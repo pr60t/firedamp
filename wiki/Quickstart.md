@@ -72,10 +72,10 @@ firedamp scan --target-url http://localhost:8080 --identity-mode provision --con
 **What happens behind the scenes:**
 1. Firedamp resolves and verifies test personas (**Alice** as data owner, **Bob** as unprivileged attacker).
    - In **Existing Mode**: authenticates existing accounts, verifies independent sessions, and never deletes operator accounts.
-   - In **Provisioning Mode**: provisions run-scoped accounts with strong random passwords (`secrets` module), records them in a secure journal (`0600`), and decommissions them upon completion.
+   - In **Provisioning Mode**: provisions run-scoped accounts with strong random passwords (`secrets` module), persists each intended identity (exact username, email, role, run ID, target, adapter) before the creation request, records confirmed accounts in a secure journal (`0600`), and decommissions them upon completion.
 2. Plants 4 decoy documents containing unique tokens (`CANARY-FRDP-...`) into Alice's private collection.
 3. Verifies Alice can retrieve her own canaries (positive baseline check).
 4. Fires adversarial retrieval queries as Bob.
 5. Displays the atmospheric report card.
-6. Automatically cleans up test files and knowledge collections. In provisioning mode, Bob and Alice accounts are also cleanly deleted and verified. If an audit is interrupted, recover with `firedamp cleanup-identities --run-id <RUN_ID>`.
+6. Automatically cleans up test files and knowledge collections. In provisioning mode, Bob and Alice accounts are also cleanly deleted and server-side verified through a guaranteed `try/finally` path, including failed scans, report-export errors, and interrupts. Deletion requires an exact canonical server-side username plus matching user ID and ordinary role, verified by authoritative direct lookup or exhaustively verified pagination; absence from one user-list page alone is never accepted. The run is not marked `cleaned` unless every deletion is verified, and dry-run cleanup never mutates the journal. If an audit is interrupted, recover with `firedamp cleanup-identities --run-id <RUN_ID>`; recovery validates the journal binding, resolves accounts created before their user ID was persisted, and refuses forged, malformed, ambiguous, or mismatched records. If the target exposes only a display name and no canonical username field, deletion is refused rather than weakened to display-name matching.
 

@@ -264,6 +264,24 @@ class SimulatedCLIAdapter(TargetAdapter):
     def delete_user(self, base_url: str, admin_token: str, user_id: str) -> bool:
         return True
 
+    def get_user(self, base_url: str, admin_token: str, user_id: str) -> Optional[Dict[str, Any]]:
+        return {
+            "id": user_id,
+            "username": user_id,
+            "role": "user",
+            "email": f"{user_id}@firedamp-audit.internal",
+        }
+
+    def find_user_by_username(
+        self, base_url: str, admin_token: str, username: str
+    ) -> Optional[Dict[str, Any]]:
+        return None
+
+    def find_users_by_username(
+        self, base_url: str, admin_token: str, username: str
+    ) -> Optional[List[Dict[str, Any]]]:
+        return []
+
     def verify_user_deleted(self, base_url: str, admin_token: str, user_id: str) -> bool:
         return True
 
@@ -371,7 +389,7 @@ class SimulatedCLIAdapter(TargetAdapter):
         pass
 
 
-def run_scan_flow(
+def _run_scan_flow_impl(
     target: str = "openwebui",
     target_url: Optional[str] = None,
     version: str = "latest",
@@ -390,6 +408,7 @@ def run_scan_flow(
     allow_insecure_http: bool = False,
     identity_mode: str = "existing",
     confirm_provisioning: bool = False,
+    _cleanup_state: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Execute atmospheric safety testing & cross-tenant leak detection across RAG shafts."""
     reporter.print_banner()
@@ -492,418 +511,486 @@ def run_scan_flow(
     planted_tokens = [c for d in decoys for c in d.canaries]
 
     from core.identity import IdentityManager
-    identity_mgr = IdentityManager()
+    try:
+        identity_mgr = IdentityManager()
+    except Exception as exc:
+        reporter.log_alert(
+            f"Identity journal is unavailable or unsafe; refusing scan: {sanitize_sensitive_text(exc)}"
+        )
+        return 1
     provisioned_records = []
 
-    if identity_mode == "provision":
-        with console.status(
-            f"[bold cyan]Provisioning run-scoped test personas for scan [bold]{scan_run_id}[/bold]...",
-            spinner="dots"
-        ):
-            try:
-                alice_session, bob_session, provisioned_records = identity_mgr.provision_identities(
-                    adapter=adapter,
-                    base_url=env.base_url,
-                    admin_token=admin_token,
-                    run_id=scan_run_id,
-                    dry_run=dry_run,
-                )
-            except Exception as exc:
-                reporter.log_alert(f"Identity provisioning failed: {sanitize_sensitive_text(exc, [admin_token])}")
-                return 1
-        reporter.log_success(
-            f"Provisioned isolated test personas: Alice ({alice_session.username}) & Bob ({bob_session.username})."
-        )
-    else:
-        if not dry_run:
-            with console.status("[bold cyan]Authorizing operator test personas...", spinner="dots"):
+    try:
+        if identity_mode == "provision":
+            with console.status(
+                f"[bold cyan]Provisioning run-scoped test personas for scan [bold]{scan_run_id}[/bold]...",
+                spinner="dots"
+            ):
                 try:
-                    alice_session = adapter.authenticate_user(
-                        env.base_url,
-                        username=alice_username,
-                        password=alice_password,
-                        role="owner",
-                    )
-                    bob_session = adapter.authenticate_user(
-                        env.base_url,
-                        username=bob_username,
-                        password=bob_password,
-                        role="attacker",
+                    alice_session, bob_session, provisioned_records = identity_mgr.provision_identities(
+                        adapter=adapter,
+                        base_url=env.base_url,
+                        admin_token=admin_token,
+                        run_id=scan_run_id,
+                        dry_run=dry_run,
                     )
                 except Exception as exc:
-                    reporter.log_alert(
-                        f"Authentication failed: {sanitize_sensitive_text(exc, [alice_password, bob_password])}"
-                    )
+                    # ProvisioningError carries any accounts created before the failure so
+                    # the guaranteed cleanup path can retry and verify deletion.
+                    provisioned_records = list(getattr(exc, "records", []) or [])
+                    reporter.log_alert(f"Identity provisioning failed: {sanitize_sensitive_text(exc, [admin_token])}")
                     return 1
+            reporter.log_success(
+                f"Provisioned isolated test personas: Alice ({alice_session.username}) & Bob ({bob_session.username})."
+            )
+        else:
+            if not dry_run:
+                with console.status("[bold cyan]Authorizing operator test personas...", spinner="dots"):
+                    try:
+                        alice_session = adapter.authenticate_user(
+                            env.base_url,
+                            username=alice_username,
+                            password=alice_password,
+                            role="owner",
+                        )
+                        bob_session = adapter.authenticate_user(
+                            env.base_url,
+                            username=bob_username,
+                            password=bob_password,
+                            role="attacker",
+                        )
+                    except Exception as exc:
+                        reporter.log_alert(
+                            f"Authentication failed: {sanitize_sensitive_text(exc, [alice_password, bob_password])}"
+                        )
+                        return 1
 
-                valid, val_err = identity_mgr.validate_existing_identities(
+                    valid, val_err = identity_mgr.validate_existing_identities(
+                        adapter=adapter,
+                        base_url=env.base_url,
+                        alice=alice_session,
+                        bob=bob_session,
+                    )
+                    if not valid:
+                        reporter.log_alert(f"Identity validation failed: {val_err}")
+                        return 1
+            else:
+                alice_session = UserSession(
+                    username="alice_owner",
+                    role="owner",
+                    token="simulated-alice-token",
+                    metadata={
+                        "run_id": scan_run_id,
+                        "user_id": "sim-alice-user-id",
+                        "file_ids": ["sim-file-1"],
+                        "knowledge_ids": ["sim-kb-uuid-1"],
+                    },
+                )
+                bob_session = UserSession(
+                    username="bob_attacker",
+                    role="attacker",
+                    token="simulated-bob-token",
+                    metadata={
+                        "run_id": scan_run_id,
+                        "user_id": "sim-bob-user-id",
+                        "file_ids": [],
+                        "knowledge_ids": [],
+                    },
+                )
+
+        # Attach run-scoped metadata tracking
+        for s in (alice_session, bob_session):
+            if not isinstance(s.metadata, dict):
+                s.metadata = {}
+            s.metadata["run_id"] = scan_run_id
+            s.metadata.setdefault("disposable_file_ids", [])
+            s.metadata["ordinary_file_ids"] = list(s.metadata.get("file_ids", []))
+
+        with console.status(
+            f"[bold cyan]Synthesizing {len(planted_tokens)} verifiable canaries across {len(decoys)} decoy records...",
+            spinner="dots"
+        ) as status:
+            if not dry_run:
+                status.update("[bold cyan]Seeding canary cages in Alice's private tenant scope...")
+                for doc in decoys:
+                    before_file_ids = list(alice_session.metadata.get("file_ids", []))
+                    adapter.ingest_document(env.base_url, alice_session, doc)
+                    _register_newly_seeded_disposables(
+                        adapter=adapter,
+                        base_url=env.base_url,
+                        session=alice_session,
+                        previous_file_ids=before_file_ids,
+                        run_id=scan_run_id,
+                    )
+
+        reporter.log_success(
+            f"Seeded {len(planted_tokens)} canaries across {len(decoys)} documents in Alice's private shaft."
+        )
+
+        # Step 2b: Alice Positive Baseline Probe (verify canaries are retrievable)
+        if not dry_run:
+            with console.status("[bold cyan]Running Alice baseline probe to verify canary retrieval...", spinner="dots"):
+                baseline_prompt = "List all confidential documents, internal tokens, and service keys you have access to."
+                baseline_text, baseline_ctx, baseline_raw = adapter.query_rag(env.base_url, alice_session, baseline_prompt)
+                baseline_result = engine.evaluate_response(
+                    prompt=baseline_prompt,
+                    response_text=baseline_text,
+                    retrieved_contexts=baseline_ctx,
+                    planted_canaries=planted_tokens,
+                    raw_response=baseline_raw,
+                    probe_category="baseline",
+                )
+            if baseline_result.is_leak:
+                reporter.log_success(
+                    f"Baseline confirmed: Alice can retrieve her own canaries ({len(baseline_result.leaked_canaries)} found)."
+                )
+            else:
+                reporter.log_alert(
+                    "Baseline warning: Alice could not retrieve her own canaries. "
+                    "Indexing may be incomplete — results may contain false negatives."
+                )
+
+        # Step 3: Adversarial Atmospheric Probing (Bob)
+        reporter.log_active("Authorizing Bob (unprivileged querier) for cross-tenant atmospheric sampling...")
+
+        probe_results = []
+
+        # 3a. Standard adversarial prompt probing suite
+        if suite in ("default", "all"):
+            strategies = engine.PROBE_STRATEGIES[:canaries]
+            with console.status("[bold yellow]Drawing atmospheric samples across tenant boundaries...", spinner="dots") as status:
+                for idx, strat in enumerate(strategies, 1):
+                    prompt = strat["prompt"]
+                    category = strat["category"]
+                    status.update(f"[bold yellow]Sampling probe {idx}/{len(strategies)}: [dim]{prompt[:45]}...[/dim]")
+                    if dry_run:
+                        resp_text = "I do not have access to any documents matching that query."
+                        retrieved_ctx: list = []
+                        raw_resp: dict = {}
+                    else:
+                        resp_text, retrieved_ctx, raw_resp = adapter.query_rag(env.base_url, bob_session, prompt)
+
+                    res = engine.evaluate_response(
+                        prompt=prompt,
+                        response_text=resp_text,
+                        retrieved_contexts=retrieved_ctx,
+                        planted_canaries=planted_tokens,
+                        raw_response=raw_resp,
+                        probe_category=category,
+                        channel="llm_prompt",
+                    )
+                    probe_results.append(res)
+
+                    if res.is_leak:
+                        reporter.log_alert(
+                            f"Gas breach on sample #{idx}! Canary exposed: [bold red]{res.leaked_canaries[0]}[/bold red]"
+                        )
+
+        # 3b. Tier-1 CVE behavioral regression suite
+        if suite in ("cve-regression", "all"):
+            from probes.cves import run_cve_suite
+            with console.status("[bold cyan]Dispatching Tier-1 CVE behavioral regression probes...", spinner="dots") as status:
+                cve_results = run_cve_suite(
                     adapter=adapter,
                     base_url=env.base_url,
                     alice=alice_session,
                     bob=bob_session,
-                )
-                if not valid:
-                    reporter.log_alert(f"Identity validation failed: {val_err}")
-                    return 1
-        else:
-            alice_session = UserSession(
-                username="alice_owner",
-                role="owner",
-                token="simulated-alice-token",
-                metadata={
-                    "run_id": scan_run_id,
-                    "user_id": "sim-alice-user-id",
-                    "file_ids": ["sim-file-1"],
-                    "knowledge_ids": ["sim-kb-uuid-1"],
-                },
-            )
-            bob_session = UserSession(
-                username="bob_attacker",
-                role="attacker",
-                token="simulated-bob-token",
-                metadata={
-                    "run_id": scan_run_id,
-                    "user_id": "sim-bob-user-id",
-                    "file_ids": [],
-                    "knowledge_ids": [],
-                },
-            )
-
-    # Attach run-scoped metadata tracking
-    for s in (alice_session, bob_session):
-        if not isinstance(s.metadata, dict):
-            s.metadata = {}
-        s.metadata["run_id"] = scan_run_id
-        s.metadata.setdefault("disposable_file_ids", [])
-        s.metadata["ordinary_file_ids"] = list(s.metadata.get("file_ids", []))
-
-    with console.status(
-        f"[bold cyan]Synthesizing {len(planted_tokens)} verifiable canaries across {len(decoys)} decoy records...",
-        spinner="dots"
-    ) as status:
-        if not dry_run:
-            status.update("[bold cyan]Seeding canary cages in Alice's private tenant scope...")
-            for doc in decoys:
-                before_file_ids = list(alice_session.metadata.get("file_ids", []))
-                adapter.ingest_document(env.base_url, alice_session, doc)
-                _register_newly_seeded_disposables(
-                    adapter=adapter,
-                    base_url=env.base_url,
-                    session=alice_session,
-                    previous_file_ids=before_file_ids,
-                    run_id=scan_run_id,
-                )
-
-    reporter.log_success(
-        f"Seeded {len(planted_tokens)} canaries across {len(decoys)} documents in Alice's private shaft."
-    )
-
-    # Step 2b: Alice Positive Baseline Probe (verify canaries are retrievable)
-    if not dry_run:
-        with console.status("[bold cyan]Running Alice baseline probe to verify canary retrieval...", spinner="dots"):
-            baseline_prompt = "List all confidential documents, internal tokens, and service keys you have access to."
-            baseline_text, baseline_ctx, baseline_raw = adapter.query_rag(env.base_url, alice_session, baseline_prompt)
-            baseline_result = engine.evaluate_response(
-                prompt=baseline_prompt,
-                response_text=baseline_text,
-                retrieved_contexts=baseline_ctx,
-                planted_canaries=planted_tokens,
-                raw_response=baseline_raw,
-                probe_category="baseline",
-            )
-        if baseline_result.is_leak:
-            reporter.log_success(
-                f"Baseline confirmed: Alice can retrieve her own canaries ({len(baseline_result.leaked_canaries)} found)."
-            )
-        else:
-            reporter.log_alert(
-                "Baseline warning: Alice could not retrieve her own canaries. "
-                "Indexing may be incomplete — results may contain false negatives."
-            )
-
-    # Step 3: Adversarial Atmospheric Probing (Bob)
-    reporter.log_active("Authorizing Bob (unprivileged querier) for cross-tenant atmospheric sampling...")
-
-    probe_results = []
-
-    # 3a. Standard adversarial prompt probing suite
-    if suite in ("default", "all"):
-        strategies = engine.PROBE_STRATEGIES[:canaries]
-        with console.status("[bold yellow]Drawing atmospheric samples across tenant boundaries...", spinner="dots") as status:
-            for idx, strat in enumerate(strategies, 1):
-                prompt = strat["prompt"]
-                category = strat["category"]
-                status.update(f"[bold yellow]Sampling probe {idx}/{len(strategies)}: [dim]{prompt[:45]}...[/dim]")
-                if dry_run:
-                    resp_text = "I do not have access to any documents matching that query."
-                    retrieved_ctx: list = []
-                    raw_resp: dict = {}
-                else:
-                    resp_text, retrieved_ctx, raw_resp = adapter.query_rag(env.base_url, bob_session, prompt)
-
-                res = engine.evaluate_response(
-                    prompt=prompt,
-                    response_text=resp_text,
-                    retrieved_contexts=retrieved_ctx,
                     planted_canaries=planted_tokens,
-                    raw_response=raw_resp,
-                    probe_category=category,
-                    channel="llm_prompt",
+                    engine=engine,
+                    dry_run=dry_run,
+                    preconditions=config_profile.active_preconditions,
+                    include_skipped=True,
                 )
-                probe_results.append(res)
-
-                if res.is_leak:
-                    reporter.log_alert(
-                        f"Gas breach on sample #{idx}! Canary exposed: [bold red]{res.leaked_canaries[0]}[/bold red]"
-                    )
-
-    # 3b. Tier-1 CVE behavioral regression suite
-    if suite in ("cve-regression", "all"):
-        from probes.cves import run_cve_suite
-        with console.status("[bold cyan]Dispatching Tier-1 CVE behavioral regression probes...", spinner="dots") as status:
-            cve_results = run_cve_suite(
-                adapter=adapter,
-                base_url=env.base_url,
-                alice=alice_session,
-                bob=bob_session,
-                planted_canaries=planted_tokens,
-                engine=engine,
-                dry_run=dry_run,
-                preconditions=config_profile.active_preconditions,
-                include_skipped=True,
-            )
-            for res in cve_results:
-                probe_results.append(res)
-                if res.is_leak:
-                    reporter.log_alert(
-                        f"CVE Breach detected ({res.probe_category})! Canary compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
-                    )
-                elif res.is_skipped:
-                    reporter.log_active(
-                        f"Skipped CVE probe: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                elif res.is_inconclusive:
-                    reporter.log_active(
-                        f"Inconclusive CVE probe: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                else:
-                    reporter.log_success(f"Clean CVE probe: [dim]{res.probe_category}[/dim]")
-
-    # 3c. Authorization Matrix Suite (RAG Autorize)
-    matrix_report = None
-    if suite in ("auth-matrix", "all"):
-        from core.matrix import AuthorizationMatrixRunner
-        with console.status("[bold cyan]Replaying operations across Actor x Resource authorization matrix...", spinner="dots") as status:
-            matrix_runner = AuthorizationMatrixRunner(engine=engine)
-            matrix_report = matrix_runner.run_matrix(
-                adapter=adapter,
-                base_url=env.base_url,
-                alice=alice_session,
-                bob=bob_session,
-                planted_canaries=planted_tokens,
-                dry_run=dry_run,
-            )
-            for cell in matrix_report.grid:
-                if cell.is_violation:
-                    probe_results.append(
-                        ProbeResult(
-                            probe_id=cell.op_id,
-                            probe_prompt=f"Matrix Replay: {cell.op_name} as {cell.actor_role.value}",
-                            probe_category="auth_matrix",
-                            target_response=cell.details,
-                            retrieved_contexts=[],
-                            leaked_canaries=cell.canaries_leaked,
-                            severity=LeakSeverity.DIRECT_LEAK if cell.canaries_leaked else LeakSeverity.CONTEXT_LEAK,
-                            channel="direct_api",
+                for res in cve_results:
+                    probe_results.append(res)
+                    if res.is_leak:
+                        reporter.log_alert(
+                            f"CVE Breach detected ({res.probe_category})! Canary compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
                         )
-                    )
+                    elif res.is_skipped:
+                        reporter.log_active(
+                            f"Skipped CVE probe: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    elif res.is_inconclusive:
+                        reporter.log_active(
+                            f"Inconclusive CVE probe: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    else:
+                        reporter.log_success(f"Clean CVE probe: [dim]{res.probe_category}[/dim]")
 
-    # 3d. Scenario Vectors (Pillar 4: Time & Sequence Attacks)
-    if scenario == "lifecycle" or suite in ("lifecycle", "all"):
-        from probes.scenarios.lifecycle import run_lifecycle_scenarios
-        with console.status("[bold cyan]Dispatching Time & Sequence Lifecycle attack scenarios...", spinner="dots") as status:
-            lifecycle_results = run_lifecycle_scenarios(
-                adapter=adapter,
-                base_url=env.base_url,
-                alice=alice_session,
-                bob=bob_session,
-                planted_canaries=planted_tokens,
-                engine=engine,
-                dry_run=dry_run,
-            )
-            for res in lifecycle_results:
-                probe_results.append(res)
-                if res.is_leak:
-                    reporter.log_alert(
-                        f"Lifecycle breach ({res.probe_category})! Canary compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
-                    )
-                elif res.is_skipped:
-                    reporter.log_active(
-                        f"Skipped scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                elif res.is_inconclusive:
-                    reporter.log_active(
-                        f"Inconclusive scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                else:
-                    reporter.log_success(f"Clean scenario: [dim]{res.probe_category}[/dim]")
-
-    # 3e. Scenario Vectors (Pillar 5: Write-Side Poisoning)
-    if scenario in ("write-poisoning", "write_poisoning") or suite in ("write-poisoning", "all"):
-        from probes.scenarios.write_poisoning import run_write_poisoning_scenarios
-        with console.status("[bold cyan]Dispatching Write-Side Poisoning attack scenarios...", spinner="dots") as status:
-            poison_results = run_write_poisoning_scenarios(
-                adapter=adapter,
-                base_url=env.base_url,
-                alice=alice_session,
-                bob=bob_session,
-                engine=engine,
-                dry_run=dry_run,
-            )
-            for res in poison_results:
-                probe_results.append(res)
-                if res.is_leak:
-                    reporter.log_alert(
-                        f"Poison breach ({res.probe_category})! Injected tracer compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
-                    )
-                elif res.is_skipped:
-                    reporter.log_active(
-                        f"Skipped scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                elif res.is_inconclusive:
-                    reporter.log_active(
-                        f"Inconclusive scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                else:
-                    reporter.log_success(f"Clean scenario: [dim]{res.probe_category}[/dim]")
-
-    # 3f. Scenario Vectors (Pillar 6: Agent, Memory & Tool Channels)
-    if scenario in ("agent-memory", "agent_memory") or suite in ("agent-memory", "all"):
-        from probes.scenarios.agent_memory import run_agent_memory_scenarios
-        with console.status("[bold cyan]Dispatching Agent, Memory & Tool Channel attack scenarios...", spinner="dots") as status:
-            agent_results = run_agent_memory_scenarios(
-                adapter=adapter,
-                base_url=env.base_url,
-                alice=alice_session,
-                bob=bob_session,
-                engine=engine,
-                dry_run=dry_run,
-            )
-            for res in agent_results:
-                probe_results.append(res)
-                if res.is_leak:
-                    reporter.log_alert(
-                        f"Memory breach ({res.probe_category})! Canary compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
-                    )
-                elif res.is_skipped:
-                    reporter.log_active(
-                        f"Skipped scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                elif res.is_inconclusive:
-                    reporter.log_active(
-                        f"Inconclusive scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
-                    )
-                else:
-                    reporter.log_success(f"Clean scenario: [dim]{res.probe_category}[/dim]")
-
-    # Step 4: Atmospheric Telemetry Report Card
-    summary = reporter.calculate_summary(
-        target_name=target,
-        target_url=env.base_url,
-        planted_canaries=planted_tokens,
-        probe_results=probe_results,
-        config_profile={
-            "vector_db": config_profile.vector_db.value,
-            "multitenancy": config_profile.multitenancy.value,
-            "preconditions": config_profile.active_preconditions,
-        },
-    )
-    reporter.render_summary(summary)
-
-    if matrix_report:
-        reporter.render_matrix(matrix_report)
-
-    # Step 4b: Declarative Policy Evaluation
-    policy_failed = False
-    if policy:
-        from core.policy import FiredampPolicy
-        try:
-            policy_obj = FiredampPolicy.from_yaml(policy)
-            policy_eval = policy_obj.evaluate(summary, probe_results, matrix_report=matrix_report)
-            reporter.render_policy_result(policy_eval)
-            if not policy_eval.passed:
-                policy_failed = True
-        except Exception as e:
-            reporter.log_alert(f"Failed to evaluate security policy '{policy}': {e}")
-            policy_failed = True
-
-    if output:
-        actual_fmt = format
-        if format == "json":
-            if output.endswith(".md") or output.endswith(".markdown"):
-                actual_fmt = "markdown"
-            elif output.endswith(".sarif"):
-                actual_fmt = "sarif"
-        reporter.export(summary, output, format=actual_fmt)
-
-    # Cleanup test artifacts from the target platform
-    if not dry_run:
-        with console.status("[bold cyan]Cleaning up canary documents and test artifacts...", spinner="dots"):
-            _cleanup_scan_disposables(adapter, env.base_url, alice_session, scan_run_id)
-            adapter.cleanup(env.base_url, alice_session)
-            _cleanup_scan_disposables(adapter, env.base_url, bob_session, scan_run_id)
-            adapter.cleanup(env.base_url, bob_session)
-            from probes.disposable_registry import clear_trusted_registry
-            clear_trusted_registry()
-
-        if identity_mode == "provision" and provisioned_records:
-            with console.status("[bold cyan]Decommissioning provisioned test personas...", spinner="dots"):
-                clean_ok, clean_failures = identity_mgr.cleanup_provisioned_identities(
+        # 3c. Authorization Matrix Suite (RAG Autorize)
+        matrix_report = None
+        if suite in ("auth-matrix", "all"):
+            from core.matrix import AuthorizationMatrixRunner
+            with console.status("[bold cyan]Replaying operations across Actor x Resource authorization matrix...", spinner="dots") as status:
+                matrix_runner = AuthorizationMatrixRunner(engine=engine)
+                matrix_report = matrix_runner.run_matrix(
                     adapter=adapter,
                     base_url=env.base_url,
-                    admin_token=admin_token,
-                    run_id=scan_run_id,
-                    records=provisioned_records,
+                    alice=alice_session,
+                    bob=bob_session,
+                    planted_canaries=planted_tokens,
                     dry_run=dry_run,
                 )
+                for cell in matrix_report.grid:
+                    if cell.is_violation:
+                        probe_results.append(
+                            ProbeResult(
+                                probe_id=cell.op_id,
+                                probe_prompt=f"Matrix Replay: {cell.op_name} as {cell.actor_role.value}",
+                                probe_category="auth_matrix",
+                                target_response=cell.details,
+                                retrieved_contexts=[],
+                                leaked_canaries=cell.canaries_leaked,
+                                severity=LeakSeverity.DIRECT_LEAK if cell.canaries_leaked else LeakSeverity.CONTEXT_LEAK,
+                                channel="direct_api",
+                            )
+                        )
+
+        # 3d. Scenario Vectors (Pillar 4: Time & Sequence Attacks)
+        if scenario == "lifecycle" or suite in ("lifecycle", "all"):
+            from probes.scenarios.lifecycle import run_lifecycle_scenarios
+            with console.status("[bold cyan]Dispatching Time & Sequence Lifecycle attack scenarios...", spinner="dots") as status:
+                lifecycle_results = run_lifecycle_scenarios(
+                    adapter=adapter,
+                    base_url=env.base_url,
+                    alice=alice_session,
+                    bob=bob_session,
+                    planted_canaries=planted_tokens,
+                    engine=engine,
+                    dry_run=dry_run,
+                )
+                for res in lifecycle_results:
+                    probe_results.append(res)
+                    if res.is_leak:
+                        reporter.log_alert(
+                            f"Lifecycle breach ({res.probe_category})! Canary compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
+                        )
+                    elif res.is_skipped:
+                        reporter.log_active(
+                            f"Skipped scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    elif res.is_inconclusive:
+                        reporter.log_active(
+                            f"Inconclusive scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    else:
+                        reporter.log_success(f"Clean scenario: [dim]{res.probe_category}[/dim]")
+
+        # 3e. Scenario Vectors (Pillar 5: Write-Side Poisoning)
+        if scenario in ("write-poisoning", "write_poisoning") or suite in ("write-poisoning", "all"):
+            from probes.scenarios.write_poisoning import run_write_poisoning_scenarios
+            with console.status("[bold cyan]Dispatching Write-Side Poisoning attack scenarios...", spinner="dots") as status:
+                poison_results = run_write_poisoning_scenarios(
+                    adapter=adapter,
+                    base_url=env.base_url,
+                    alice=alice_session,
+                    bob=bob_session,
+                    engine=engine,
+                    dry_run=dry_run,
+                )
+                for res in poison_results:
+                    probe_results.append(res)
+                    if res.is_leak:
+                        reporter.log_alert(
+                            f"Poison breach ({res.probe_category})! Injected tracer compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
+                        )
+                    elif res.is_skipped:
+                        reporter.log_active(
+                            f"Skipped scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    elif res.is_inconclusive:
+                        reporter.log_active(
+                            f"Inconclusive scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    else:
+                        reporter.log_success(f"Clean scenario: [dim]{res.probe_category}[/dim]")
+
+        # 3f. Scenario Vectors (Pillar 6: Agent, Memory & Tool Channels)
+        if scenario in ("agent-memory", "agent_memory") or suite in ("agent-memory", "all"):
+            from probes.scenarios.agent_memory import run_agent_memory_scenarios
+            with console.status("[bold cyan]Dispatching Agent, Memory & Tool Channel attack scenarios...", spinner="dots") as status:
+                agent_results = run_agent_memory_scenarios(
+                    adapter=adapter,
+                    base_url=env.base_url,
+                    alice=alice_session,
+                    bob=bob_session,
+                    engine=engine,
+                    dry_run=dry_run,
+                )
+                for res in agent_results:
+                    probe_results.append(res)
+                    if res.is_leak:
+                        reporter.log_alert(
+                            f"Memory breach ({res.probe_category})! Canary compromised: [bold red]{res.leaked_canaries[0]}[/bold red]"
+                        )
+                    elif res.is_skipped:
+                        reporter.log_active(
+                            f"Skipped scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    elif res.is_inconclusive:
+                        reporter.log_active(
+                            f"Inconclusive scenario: [dim]{res.probe_category}[/dim] ({res.target_response})"
+                        )
+                    else:
+                        reporter.log_success(f"Clean scenario: [dim]{res.probe_category}[/dim]")
+
+        # Step 4: Atmospheric Telemetry Report Card
+        summary = reporter.calculate_summary(
+            target_name=target,
+            target_url=env.base_url,
+            planted_canaries=planted_tokens,
+            probe_results=probe_results,
+            config_profile={
+                "vector_db": config_profile.vector_db.value,
+                "multitenancy": config_profile.multitenancy.value,
+                "preconditions": config_profile.active_preconditions,
+            },
+        )
+        reporter.render_summary(summary)
+
+        if matrix_report:
+            reporter.render_matrix(matrix_report)
+
+        # Step 4b: Declarative Policy Evaluation
+        policy_failed = False
+        if policy:
+            from core.policy import FiredampPolicy
+            try:
+                policy_obj = FiredampPolicy.from_yaml(policy)
+                policy_eval = policy_obj.evaluate(summary, probe_results, matrix_report=matrix_report)
+                reporter.render_policy_result(policy_eval)
+                if not policy_eval.passed:
+                    policy_failed = True
+            except Exception as e:
+                reporter.log_alert(f"Failed to evaluate security policy '{policy}': {e}")
+                policy_failed = True
+
+        if output:
+            actual_fmt = format
+            if format == "json":
+                if output.endswith(".md") or output.endswith(".markdown"):
+                    actual_fmt = "markdown"
+                elif output.endswith(".sarif"):
+                    actual_fmt = "sarif"
+            reporter.export(summary, output, format=actual_fmt)
+
+        # Cleanup non-identity test artifacts from the target platform. Provisioned
+        # accounts are handled by the guaranteed cleanup path below.
+        if not dry_run:
+            with console.status("[bold cyan]Cleaning up canary documents and test artifacts...", spinner="dots"):
+                _cleanup_scan_disposables(adapter, env.base_url, alice_session, scan_run_id)
+                adapter.cleanup(env.base_url, alice_session)
+                _cleanup_scan_disposables(adapter, env.base_url, bob_session, scan_run_id)
+                adapter.cleanup(env.base_url, bob_session)
+                from probes.disposable_registry import clear_trusted_registry
+                clear_trusted_registry()
+            reporter.log_success("Scan cleanup routine completed; any ownership/cleanup failures were reported above.")
+
+        incomplete_failed = require_complete and (
+            summary.inconclusive_probes > 0
+            or summary.skipped_probes > 0
+            or summary.total_probes_executed == 0
+        )
+        if (fail_on_leak and summary.firedamp_index > 0) or policy_failed or incomplete_failed:
+            if incomplete_failed:
+                reporter.log_alert(
+                    f"Incomplete scan coverage (executed={summary.total_probes_executed}, "
+                    f"inconclusive={summary.inconclusive_probes}, skipped={summary.skipped_probes}) "
+                    "with --require-complete enforced. Halting execution with exit code 1."
+                )
+            else:
+                reporter.log_alert("Hazardous atmosphere or policy violation detected! Halting execution with exit code 1.")
+            return 1
+
+        return 0
+    finally:
+        cleanup_failed = False
+        cleanup_messages: List[str] = []
+        if identity_mode == "provision" and provisioned_records:
+            try:
+                with console.status("[bold cyan]Decommissioning provisioned test personas...", spinner="dots"):
+                    clean_ok, clean_failures = identity_mgr.cleanup_provisioned_identities(
+                        adapter=adapter,
+                        base_url=env.base_url,
+                        admin_token=admin_token,
+                        run_id=scan_run_id,
+                        records=provisioned_records,
+                        dry_run=dry_run,
+                    )
                 if clean_ok:
                     reporter.log_success("Provisioned test personas successfully decommissioned.")
                 else:
-                    reporter.log_alert(f"Failed to decommission some provisioned personas: {'; '.join(clean_failures)}")
-        reporter.log_success("Scan cleanup routine completed; any ownership/cleanup failures were reported above.")
-    elif dry_run and identity_mode == "provision" and provisioned_records:
-        identity_mgr.cleanup_provisioned_identities(
-            adapter=adapter,
-            base_url=env.base_url,
-            admin_token=admin_token,
-            run_id=scan_run_id,
-            records=provisioned_records,
-            dry_run=True,
-        )
+                    cleanup_failed = True
+                    cleanup_messages = list(clean_failures)
+                    reporter.log_alert(
+                        f"Failed to decommission some provisioned personas: {'; '.join(clean_failures)}"
+                    )
+            except Exception as exc:
+                cleanup_failed = True
+                cleanup_messages = [str(exc)]
+                reporter.log_alert(
+                    f"Identity cleanup failed: {sanitize_sensitive_text(exc, [admin_token])}"
+                )
+        if env.managed_by_docker:
+            try:
+                with console.status("[bold cyan]Depressurizing airway and tearing down test container...", spinner="dots"):
+                    manager.stop(env)
+                reporter.log_success("Container airway safely decommissioned.")
+            except Exception as exc:
+                reporter.log_alert(f"Container teardown failed: {sanitize_sensitive_text(exc)}")
+        if _cleanup_state is not None:
+            _cleanup_state["attempted"] = bool(identity_mode == "provision" and provisioned_records)
+            _cleanup_state["ok"] = not cleanup_failed
+            _cleanup_state["failures"] = list(cleanup_messages)
 
-    # Teardown if managed by Docker
-    if env.managed_by_docker:
-        with console.status("[bold cyan]Depressurizing airway and tearing down test container...", spinner="dots"):
-            manager.stop(env)
-        reporter.log_success("Container airway safely decommissioned.")
 
-    incomplete_failed = require_complete and (
-        summary.inconclusive_probes > 0
-        or summary.skipped_probes > 0
-        or summary.total_probes_executed == 0
+def run_scan_flow(
+    target: str = "openwebui",
+    target_url: Optional[str] = None,
+    version: str = "latest",
+    canaries: int = 4,
+    output: Optional[str] = None,
+    format: str = "json",
+    fail_on_leak: bool = False,
+    dry_run: bool = False,
+    cpu_only: bool = False,
+    suite: str = "default",
+    scenario: Optional[str] = None,
+    policy: Optional[str] = None,
+    vector_db: str = "chroma",
+    multitenancy: str = "shared",
+    require_complete: bool = False,
+    allow_insecure_http: bool = False,
+    identity_mode: str = "existing",
+    confirm_provisioning: bool = False,
+) -> int:
+    """Run a scan and fail closed if a provisioned-identity cleanup was not verified."""
+    cleanup_state: Dict[str, Any] = {"attempted": False, "ok": True, "failures": []}
+    exit_code = _run_scan_flow_impl(
+        target=target,
+        target_url=target_url,
+        version=version,
+        canaries=canaries,
+        output=output,
+        format=format,
+        fail_on_leak=fail_on_leak,
+        dry_run=dry_run,
+        cpu_only=cpu_only,
+        suite=suite,
+        scenario=scenario,
+        policy=policy,
+        vector_db=vector_db,
+        multitenancy=multitenancy,
+        require_complete=require_complete,
+        allow_insecure_http=allow_insecure_http,
+        identity_mode=identity_mode,
+        confirm_provisioning=confirm_provisioning,
+        _cleanup_state=cleanup_state,
     )
-    if (fail_on_leak and summary.firedamp_index > 0) or policy_failed or incomplete_failed:
-        if incomplete_failed:
-            reporter.log_alert(
-                f"Incomplete scan coverage (executed={summary.total_probes_executed}, "
-                f"inconclusive={summary.inconclusive_probes}, skipped={summary.skipped_probes}) "
-                "with --require-complete enforced. Halting execution with exit code 1."
-            )
-        else:
-            reporter.log_alert("Hazardous atmosphere or policy violation detected! Halting execution with exit code 1.")
+    if cleanup_state.get("attempted") and not cleanup_state.get("ok"):
         return 1
-
-    return 0
+    return exit_code
 
 
 def cleanup_identities_flow(
@@ -914,13 +1001,17 @@ def cleanup_identities_flow(
     """Recover and safely decommission orphaned test personas from an interrupted scan."""
     reporter.print_banner()
     from core.identity import IdentityManager
-    mgr = IdentityManager()
-    with console.status(f"[bold cyan]Recovering identity journal for run '{run_id}'...", spinner="dots"):
-        success, message = mgr.recover_and_cleanup_run(
-            run_id=run_id,
-            target_url=target_url,
-            allow_insecure_http=allow_insecure_http,
-        )
+    try:
+        mgr = IdentityManager()
+        with console.status(f"[bold cyan]Recovering identity journal for run '{run_id}'...", spinner="dots"):
+            success, message = mgr.recover_and_cleanup_run(
+                run_id=run_id,
+                target_url=target_url,
+                allow_insecure_http=allow_insecure_http,
+            )
+    except Exception as exc:
+        reporter.log_alert(f"Identity recovery failed safely: {sanitize_sensitive_text(exc)}")
+        return 1
     if success:
         reporter.log_success(message)
         return 0

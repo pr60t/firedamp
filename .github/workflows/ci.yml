@@ -54,6 +54,10 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
 
+      - name: Run Integration Simulation Suite
+        run: |
+          python -m unittest discover -s tests/integration/openwebui_cve_2026_28788/simulations -v
+
       - name: Build Source Distribution & Wheel
         run: |
           mkdir -p /tmp/ci-dist

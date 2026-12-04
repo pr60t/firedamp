@@ -343,6 +343,51 @@ class TargetAdapter(ABC):
         """
         raise NotImplementedError("User provisioning is not implemented for this adapter.")
 
+    def get_user(
+        self,
+        base_url: str,
+        admin_token: str,
+        user_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves authoritative server-side record for one user ID.
+        Returns None if unsupported, inaccessible, or the user does not exist.
+        Default implementation fails closed.
+        """
+        return None
+
+    def find_user_by_username(
+        self,
+        base_url: str,
+        admin_token: str,
+        username: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Finds a user by exact canonical run-scoped username after an ambiguous
+        creation response. Returns None when the match is absent or ambiguous.
+        Default implementation returns None.
+        """
+        return None
+
+    def find_users_by_username(
+        self,
+        base_url: str,
+        admin_token: str,
+        username: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        Exhaustively enumerates every user whose canonical username exactly equals
+        the supplied run-scoped username.
+
+        Returns:
+            - List[Dict]: complete, verified enumeration (possibly empty).
+            - None: enumeration is unsupported, failed, or cannot be proven complete.
+
+        Callers require exactly one match before issuing any deletion. A None return
+        and multiple matches both fail closed. Default implementation fails closed.
+        """
+        return None
+
     def delete_user(self, base_url: str, admin_token: str, user_id: str) -> bool:
         """
         Deletes a provisioned user account by exact server-side ID using admin credentials.

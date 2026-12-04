@@ -21,6 +21,7 @@ from core.identity import (
     IdentityJournal,
     IdentityManager,
     ProvisionedIdentityRecord,
+    expected_usernames_for_run,
     generate_secure_password,
     sanitize_run_id_for_filename,
 )
@@ -71,6 +72,29 @@ class MockTargetAdapter(TargetAdapter):
             del self.users[user_id]
         self.deleted_users.append(user_id)
         return True
+
+    def get_user(self, base_url: str, admin_token: str, user_id: str):
+        if not self.check_admin_permissions(base_url, admin_token):
+            return None
+        record = self.users.get(user_id)
+        if record is None:
+            return None
+        return {"id": user_id, **record}
+
+    def find_user_by_username(self, base_url: str, admin_token: str, username: str):
+        for uid, record in self.users.items():
+            if record.get("username") == username:
+                return {"id": uid, **record}
+        return None
+
+    def find_users_by_username(self, base_url: str, admin_token: str, username: str):
+        if not self.check_admin_permissions(base_url, admin_token):
+            return None
+        return [
+            {"id": uid, **record}
+            for uid, record in self.users.items()
+            if record.get("username") == username
+        ]
 
     def verify_user_deleted(self, base_url: str, admin_token: str, user_id: str) -> bool:
         return user_id not in self.users
@@ -311,12 +335,17 @@ class TestIdentityManagerProvisioning(unittest.TestCase):
 
     def test_interrupted_run_recovery(self):
         # Manually create a journal record as if scan was interrupted before cleanup
+        alice_name, bob_name = expected_usernames_for_run("run-interrupted")
         records = [
-            ProvisionedIdentityRecord("firedamp_bob_rec", "user", "srv-id-bob-rec"),
-            ProvisionedIdentityRecord("firedamp_alice_rec", "user", "srv-id-alice-rec"),
+            ProvisionedIdentityRecord(bob_name, "user", "srv-id-bob-rec", email=f"{bob_name}@firedamp-audit.internal"),
+            ProvisionedIdentityRecord(alice_name, "user", "srv-id-alice-rec", email=f"{alice_name}@firedamp-audit.internal"),
         ]
-        self.adapter.users["srv-id-bob-rec"] = {"username": "bob"}
-        self.adapter.users["srv-id-alice-rec"] = {"username": "alice"}
+        self.adapter.users["srv-id-bob-rec"] = {
+            "username": bob_name, "role": "user", "email": f"{bob_name}@firedamp-audit.internal"
+        }
+        self.adapter.users["srv-id-alice-rec"] = {
+            "username": alice_name, "role": "user", "email": f"{alice_name}@firedamp-audit.internal"
+        }
 
         self.journal.write_journal(
             run_id="run-interrupted",
@@ -366,13 +395,137 @@ class TestOpenWebUIUserManagementMixin(unittest.TestCase):
         with patch.object(self.adapter, "_json_request", return_value={"message": "User deleted successfully"}):
             self.assertTrue(self.adapter.delete_user("https://t", "adm-tok", "usr-to-del"))
 
-    def test_verify_user_deleted_returns_true_on_404(self):
+    def test_verify_user_deleted_returns_true_on_404_after_direct_lookup_is_proven(self):
+        with patch.object(
+            self.adapter,
+            "_json_request",
+            return_value={"id": "usr-deleted", "username": "firedamp_alice_abc123"},
+        ):
+            self.assertEqual(
+                self.adapter.get_user("https://t", "adm-tok", "usr-deleted")["id"],
+                "usr-deleted",
+            )
         with patch.object(self.adapter, "_json_request", return_value={"error": "Not found", "code": 404}):
             self.assertTrue(self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-deleted"))
+
+    def test_verify_user_deleted_404_without_direct_support_fails_closed(self):
+        with patch.object(self.adapter, "_json_request", return_value={"error": "Not found", "code": 404}):
+            self.assertFalse(self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-deleted"))
 
     def test_verify_user_deleted_returns_false_if_still_exists(self):
         with patch.object(self.adapter, "_json_request", return_value={"id": "usr-still-here"}):
             self.assertFalse(self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-still-here"))
+
+    def test_get_user_returns_authoritative_record_by_exact_id(self):
+        expected = {"id": "usr-1", "username": "firedamp_alice_abc123", "role": "user"}
+        with patch.object(self.adapter, "_json_request", return_value=expected):
+            self.assertEqual(self.adapter.get_user("https://t", "adm-tok", "usr-1"), expected)
+
+    @staticmethod
+    def _paged_users_handler(pages, direct_response, total):
+        def handler(url, method="GET", data=None, headers=None, timeout=30):
+            if "/api/v1/users/?" in url:
+                page = int(url.rsplit("page=", 1)[1])
+                return pages.get(page, {"data": [], "total": total})
+            return direct_response
+        return handler
+
+    def test_verify_user_deleted_exhausts_paginated_user_list(self):
+        pages = {
+            1: {"data": [{"id": "usr-early"}], "total": 2},
+            2: {"data": [{"id": "usr-late"}], "total": 2},
+        }
+        handler = self._paged_users_handler(
+            pages, {"error": "unsupported", "code": 405}, total=2
+        )
+        with patch.object(self.adapter, "_json_request", side_effect=handler):
+            self.assertFalse(
+                self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-late")
+            )
+
+    def test_verify_user_deleted_true_when_absent_from_all_verified_pages(self):
+        pages = {1: {"data": [{"id": "usr-early"}], "total": 1}}
+        handler = self._paged_users_handler(
+            pages, {"error": "Not found", "code": 404}, total=1
+        )
+        with patch.object(self.adapter, "_json_request", side_effect=handler):
+            self.assertTrue(
+                self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-gone")
+            )
+
+    def test_verify_user_deleted_fails_closed_on_incomplete_pagination(self):
+        pages = {
+            1: {"data": [{"id": "usr-early"}], "total": 3},
+            2: {"data": [], "total": 3},
+        }
+        handler = self._paged_users_handler(
+            pages, {"error": "server error", "code": 500}, total=3
+        )
+        with patch.object(self.adapter, "_json_request", side_effect=handler):
+            self.assertFalse(
+                self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-late")
+            )
+
+    def test_verify_user_deleted_prefers_authoritative_direct_lookup(self):
+        pages = {1: {"data": [{"id": "usr-early"}], "total": 1}}
+        direct = {"id": "usr-late", "username": "firedamp_alice_abc123", "role": "user"}
+        handler = self._paged_users_handler(pages, direct, total=1)
+        with patch.object(self.adapter, "_json_request", side_effect=handler):
+            self.assertFalse(
+                self.adapter.verify_user_deleted("https://t", "adm-tok", "usr-late")
+            )
+
+    def test_find_users_by_username_paginates_all_pages(self):
+        target = "firedamp_alice_abc123"
+        pages = {
+            1: {"data": [{"id": "usr-1", "username": "other"}], "total": 2},
+            2: {"data": [{"id": "usr-2", "username": target}], "total": 2},
+        }
+        handler = self._paged_users_handler(pages, {"code": 404}, total=2)
+        with patch.object(self.adapter, "_json_request", side_effect=handler):
+            matches = self.adapter.find_users_by_username("https://t", "adm-tok", target)
+        self.assertEqual([item["id"] for item in matches], ["usr-2"])
+
+    def test_find_users_by_username_reports_multiple_exact_matches(self):
+        target = "firedamp_alice_abc123"
+        pages = {
+            1: {"data": [{"id": "usr-1", "username": target}], "total": 2},
+            2: {"data": [{"id": "usr-2", "username": target}], "total": 2},
+        }
+        handler = self._paged_users_handler(pages, {"code": 404}, total=2)
+        with patch.object(self.adapter, "_json_request", side_effect=handler):
+            matches = self.adapter.find_users_by_username("https://t", "adm-tok", target)
+        self.assertEqual([item["id"] for item in matches], ["usr-1", "usr-2"])
+
+    def test_find_users_by_username_requires_exact_canonical_username(self):
+        users = [
+            {"id": "usr-1", "name": "Other", "email": "other@example.internal"},
+            {
+                "id": "usr-2",
+                "name": "Firedamp_alice_abc123",
+                "email": "firedamp_alice_abc123@firedamp-audit.internal",
+            },
+        ]
+        # Display name and email matching alone must be insufficient.
+        with patch.object(self.adapter, "_json_request", return_value=users):
+            found = self.adapter.find_users_by_username(
+                "https://t", "adm-tok", "firedamp_alice_abc123"
+            )
+        self.assertIsNone(found)
+
+        users_with_canonical = users + [
+            {
+                "id": "usr-3",
+                "username": "firedamp_alice_abc123",
+                "name": "Firedamp Alice",
+                "email": "firedamp_alice_abc123@firedamp-audit.internal",
+            }
+        ]
+        with patch.object(self.adapter, "_json_request", return_value=users_with_canonical):
+            found = self.adapter.find_users_by_username(
+                "https://t", "adm-tok", "firedamp_alice_abc123"
+            )
+        self.assertEqual([item["id"] for item in found], ["usr-3"])
 
 
 class TestCLISmokeAndOptions(unittest.TestCase):

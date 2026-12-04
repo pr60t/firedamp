@@ -13,7 +13,7 @@ firedamp [COMMAND] [OPTIONS]
 | Command | Description |
 | :--- | :--- |
 | `firedamp scan` | Executes a multi-tenant isolation audit and canary leak test. |
-| `firedamp cleanup-identities` | Recovers and deletes provisioned test personas from interrupted scans. |
+| `firedamp cleanup-identities` | Recovers and deletes provisioned test personas from interrupted scans. Validates journal schema, run/target binding, run-scoped usernames, ordinary roles, and unique user IDs; resolves pre-creation intents with exactly one canonical-username match, uses authoritative direct lookup or exhaustively verified pagination for deletion verification, and refuses forged, malformed, ambiguous, or mismatched records without ever deleting operator identities. If the target exposes only a display name and no canonical username, deletion is refused. |
 | `firedamp list-targets` | Displays available and planned platform target adapters. |
 | `firedamp version` | Prints the Firedamp atmospheric sensor banner and version. |
 

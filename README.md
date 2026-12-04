@@ -188,10 +188,11 @@ In isolated labs with administrative access, Firedamp can automatically generate
 export FIREDAMP_PROVISION_ADMIN_TOKEN="<admin-jwt-token>"
 firedamp scan --target openwebui --target-url https://your-lab-instance.example --identity-mode provision --confirm-provisioning
 ```
-*Audit Journal & Recovery*: Dynamic provisioning writes an audit journal (mode `0600`, directory `0700`, no passwords or tokens). If a scan is interrupted before cleanup, recover and decommission orphaned test personas with:
+*Audit Journal & Recovery*: Dynamic provisioning writes an audit journal (mode `0600`, directory `0700`, no passwords or tokens). Before each account-creation request, the exact intended run-scoped username, email, role, run ID, target URL, and adapter are persisted, so recovery can resolve a server-created account even if the process died before receiving or journaling its user ID. Only run-scoped `firedamp_alice_<suffix>` / `firedamp_bob_<suffix>` ordinary-user accounts are eligible for deletion. Cleanup runs from a guaranteed `try/finally` path after successful scans, failed authentication, probe/report exceptions, and interruptible execution. Each deletion requires an exact canonical server-side username match plus matching user ID and ordinary role, and is verified with authoritative direct lookup or exhaustively verified pagination; absence from a single user-list page is never treated as deletion. The run is marked `cleaned` only when every relevant account is confirmed gone. Journal storage fails closed on symlinks, unsafe permissions, or unsafe ownership; recovery validates the journal schema, exact run ID, target URL/adapter binding, expected usernames, ordinary roles, and unique non-conflicting user IDs before issuing any delete request. Dry-run cleanup is strictly read-only and never mutates the journal. If a scan is interrupted before cleanup, recover and decommission orphaned test personas with:
 ```bash
 firedamp cleanup-identities --run-id <RUN_ID>
 ```
+Recovery refuses malformed, forged, or mismatched journals and never deletes operator-configured existing identities. If the target's user API exposes only a display name and no canonical username field (as some Open WebUI deployments do), Firedamp refuses deletion rather than weakening the identity check to display-name matching; the journal remains actionable for manual review.
 *(Non-loopback live targets require `https://` unless `--allow-insecure-http` is explicitly passed for isolated labs).*
 
 ---
@@ -203,7 +204,7 @@ The `firedamp` CLI provides commands for scanning, identity cleanup, target disc
 | Command | Description |
 | :--- | :--- |
 | `firedamp scan [OPTIONS]` | Executes isolation scans, CVE regression probes, and authorization matrix replays. |
-| `firedamp cleanup-identities` | Recovers and deletes provisioned test personas from interrupted scans. |
+| `firedamp cleanup-identities` | Recovers and deletes provisioned test personas from interrupted scans after validating the journal binding and live account ownership. |
 | `firedamp list-targets` | Lists supported and planned target adapters. |
 | `firedamp version` | Displays version and sensor status. |
 
