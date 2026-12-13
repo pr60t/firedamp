@@ -277,7 +277,7 @@ Firedamp provides two isolated Docker differential lab harnesses:
 ```text
 .
 ├── core/                # Canary generation, reporter, policy, & authorization matrix
-│   ├── engine.py        # Cryptographic canary engine & zero-VRAM matcher
+│   ├── engine.py        # High-entropy UUID canary engine & deterministic matcher
 │   ├── matrix.py        # Read-only authorization matrix replay runner
 │   ├── policy.py        # Declarative Policy-as-Code evaluator
 │   ├── reporter.py      # Telemetry rendering, Firedamp Index & exports

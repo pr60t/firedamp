@@ -17,7 +17,7 @@ Traditional authorization checkers simply look at HTTP response status codes:
 2. **Empty Envelope Leaks:** When an unauthorized user queries a resource, the API may return HTTP 200 with `{"data": []}` (enforced) or `{"data": [{"id": "...", "content": "..."}]}` (bypass).
 3. **Partial Object Serialization:** Some endpoints redact top-level fields but serialize sensitive document embeddings, chunks, or metadata keys.
 
-To eliminate both false positives and false negatives without requiring an expensive LLM evaluator, Firedamp implements **Structural Key Diffing (Jaccard Index)** combined with **Deterministic Canary Matching**.
+To keep false positives and false negatives low in modeled scenarios without requiring an expensive LLM evaluator, Firedamp combines **Structural Key Diffing (Jaccard Index)** with **Deterministic Exact-Token Canary Matching**.
 
 ---
 
@@ -38,7 +38,7 @@ During an authorization matrix audit, every candidate operation is recorded unde
 
 When a recorded `Owner` operation is replayed under another persona, the `StructuralDiffComparator` evaluates three distinct risk dimensions:
 
-### 1. Cryptographic Canary Detection (`BYPASS_CANARY`)
+### 1. Deterministic Canary Token Detection (`BYPASS_CANARY`)
 If any seeded `CanaryToken` (e.g. `CANARY-FRDP-e67a4d08-...`) appears anywhere in the replay response body (even inside error strings or headers), Firedamp immediately flags a **critical canary exfiltration breach**.
 
 ### 2. Status Code Divergence (`ENFORCED`)

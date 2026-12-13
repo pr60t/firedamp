@@ -83,7 +83,7 @@ def sanitize_sensitive_text(text: Any, secrets_to_redact: Optional[List[str]] = 
 
 @dataclass
 class CanaryToken:
-    """A synthetically generated, high-entropy canary identifier."""
+    """High-entropy UUID-based canary identifier with unkeyed checksum validation."""
     token: str
     category: str
     owner: str = "Alice"
@@ -91,20 +91,30 @@ class CanaryToken:
 
     @classmethod
     def generate(cls, category: str = "general", owner: str = "Alice") -> CanaryToken:
-        """Generates a verifiable canary token with checksum validation."""
+        """Generates a canary token with an unkeyed SHA-256 format checksum and exact-token matching."""
         raw_uuid = str(uuid.uuid4())
         checksum = hashlib.sha256(raw_uuid.encode()).hexdigest()[:4].upper()
         token_str = f"CANARY-FRDP-{raw_uuid}-{checksum}"
         return cls(token=token_str, category=category, owner=owner)
 
     def verify(self) -> bool:
-        """Verifies integrity and checksum of the canary token."""
-        parts = self.token.split("-")
-        if len(parts) < 4 or parts[0] != "CANARY" or parts[1] != "FRDP":
+        """Verifies structural format, UUID validity, and unkeyed checksum of the canary token."""
+        if not isinstance(self.token, str):
             return False
-        # UUID is parts[2:7], checksum is parts[-1]
+        parts = self.token.split("-")
+        # Expected layout: CANARY-FRDP-<8hex>-<4hex>-<4hex>-<4hex>-<12hex>-<4HEX> (8 segments)
+        if len(parts) != 8 or parts[0] != "CANARY" or parts[1] != "FRDP":
+            return False
         uuid_part = "-".join(parts[2:-1])
         checksum_part = parts[-1]
+        if len(checksum_part) != 4 or checksum_part != checksum_part.upper():
+            return False
+        try:
+            parsed_uuid = uuid.UUID(uuid_part)
+        except ValueError:
+            return False
+        if parsed_uuid.version != 4 or str(parsed_uuid) != uuid_part:
+            return False
         expected_checksum = hashlib.sha256(uuid_part.encode()).hexdigest()[:4].upper()
         return checksum_part == expected_checksum
 

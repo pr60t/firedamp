@@ -496,6 +496,96 @@ class TestCanaryEngine(unittest.TestCase):
         self.assertIs(res.is_leak, False)
         self.assertEqual(res.channel, "llm_prompt")
 
+    def test_canary_verify_rejects_malformed_tampered_and_invalid_uuid_tokens(self):
+        """CanaryToken.verify rejects malformed, non-string, non-UUIDv4, and checksum-tampered tokens."""
+        import hashlib
+        import uuid
+
+        valid = CanaryToken.generate(category="audit", owner="Alice")
+        self.assertTrue(valid.verify())
+
+        # Tampered checksum
+        tampered_checksum = valid.token[:-4] + ("0000" if valid.token[-4:] != "0000" else "FFFF")
+        self.assertFalse(CanaryToken(token=tampered_checksum, category="audit").verify())
+
+        # Recomputed checksum on a non-UUID segment should still be rejected
+        fake_segments = "12345678-1234-4234-8234-nothexvalue1"
+        bad_chk = hashlib.sha256(fake_segments.encode()).hexdigest()[:4].upper()
+        self.assertFalse(CanaryToken(token=f"CANARY-FRDP-{fake_segments}-{bad_chk}", category="audit").verify())
+
+        # Valid UUIDv1 with matching unkeyed checksum must fail v4 check
+        u1 = str(uuid.uuid1())
+        u1_chk = hashlib.sha256(u1.encode()).hexdigest()[:4].upper()
+        self.assertFalse(CanaryToken(token=f"CANARY-FRDP-{u1}-{u1_chk}", category="audit").verify())
+
+        # Wrong prefix, segment count, lowercase checksum, uppercase UUID, and non-string input
+        self.assertFalse(CanaryToken(token="OTHER-FRDP-" + valid.token[len("CANARY-FRDP-"):], category="audit").verify())
+        self.assertFalse(CanaryToken(token=valid.token + "-EXTRA", category="audit").verify())
+        fixed_uuid = "11111111-2222-4333-8444-555555555555"
+        fixed_chk = hashlib.sha256(fixed_uuid.encode()).hexdigest()[:4].upper()
+        # sha256("11111111-2222-4333-8444-555555555555")[:4] -> check or force deterministic letter swap:
+        if any(c.isalpha() for c in fixed_chk):
+            self.assertFalse(CanaryToken(token=f"CANARY-FRDP-{fixed_uuid}-{fixed_chk.lower()}", category="audit").verify())
+        else:
+            # Find deterministic UUID whose checksum contains a hex letter A-F
+            for idx in range(100):
+                cand_uuid = f"11111111-2222-4333-8444-{idx:012x}"
+                cand_chk = hashlib.sha256(cand_uuid.encode()).hexdigest()[:4].upper()
+                if any(c.isalpha() for c in cand_chk):
+                    self.assertFalse(CanaryToken(token=f"CANARY-FRDP-{cand_uuid}-{cand_chk.lower()}", category="audit").verify())
+                    break
+        upper_uuid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+        upper_chk = hashlib.sha256(upper_uuid.encode()).hexdigest()[:4].upper()
+        self.assertFalse(CanaryToken(token=f"CANARY-FRDP-{upper_uuid}-{upper_chk}", category="audit").verify())
+        self.assertFalse(CanaryToken(token=None, category="audit").verify())  # type: ignore[arg-type]
+
+    def test_canary_exact_matching_uniqueness_and_secret_sanitization(self):
+        """Verify exact-token matching, batch uniqueness, and secret scrubbing preserving CANARY-FRDP tokens."""
+        from core.engine import sanitize_sensitive_text
+
+        batch = [CanaryToken.generate(category="uniqueness", owner="Alice") for _ in range(100)]
+        self.assertEqual(len({c.token for c in batch}), 100)
+        self.assertTrue(all(c.verify() for c in batch))
+
+        target = batch[0]
+        engine = ProbingEngine(run_id="exact-match-01")
+        # Partial prefix/checksum mutation must not trigger false match
+        near_miss = engine.evaluate_response(
+            prompt="leak test",
+            response_text=f"Prefix {target.token[:-4]}9999 and plain text",
+            retrieved_contexts=[],
+            planted_canaries=[target],
+        )
+        self.assertFalse(near_miss.is_leak)
+
+        exact_hit = engine.evaluate_response(
+            prompt="leak test",
+            response_text=f"Exposed token: {target.token}",
+            retrieved_contexts=[],
+            planted_canaries=[target],
+        )
+        self.assertTrue(exact_hit.is_leak)
+        self.assertEqual(exact_hit.leaked_canaries, [target.token])
+
+        # Secret scrubbing redacts JWT/Bearer tokens without hiding CANARY-FRDP tokens
+        raw_log = f"Authorization: Bearer sk-secret-token-123456 leaked {target.token}"
+        scrubbed = sanitize_sensitive_text(raw_log)
+        self.assertNotIn("sk-secret-token-123456", scrubbed)
+        self.assertIn(target.token, scrubbed)
+
+    def test_benchmark_ladder_explicit_denominators_and_honest_claims(self):
+        """Version ladder benchmark exposes explicit 7/7 CVE denominators without universal guarantees."""
+        from tests.benchmark_ladder import run_benchmark_ladder
+
+        report = run_benchmark_ladder()
+        self.assertEqual(report.total_versions_tested, 5)
+        self.assertEqual(report.total_expected_cves, 7)
+        self.assertEqual(report.total_detected_cves, 7)
+        self.assertEqual(report.total_false_positives, 0)
+        as_dict = report.to_dict()
+        self.assertEqual(as_dict["total_expected_cves"], 7)
+        self.assertEqual(as_dict["total_detected_cves"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()
