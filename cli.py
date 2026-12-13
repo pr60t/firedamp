@@ -96,6 +96,24 @@ def resolve_live_credentials() -> Tuple[str, str, str, str]:
     return alice_user, alice_pass, bob_user, bob_pass
 
 
+def resolve_ex_member_credentials() -> Optional[Tuple[str, str]]:
+    """Resolve optional Ex-Member (Charlie) live scan credentials from environment variables.
+
+    Returns None when neither FIREDAMP_CHARLIE_USERNAME nor FIREDAMP_CHARLIE_PASSWORD is set.
+    Raises ValueError if only one of the pair is set.
+    """
+    charlie_user = os.environ.get("FIREDAMP_CHARLIE_USERNAME", "").strip()
+    charlie_pass = os.environ.get("FIREDAMP_CHARLIE_PASSWORD", "")
+
+    if not charlie_user and not charlie_pass:
+        return None
+    if not charlie_user:
+        raise ValueError("FIREDAMP_CHARLIE_USERNAME must be non-empty when FIREDAMP_CHARLIE_PASSWORD is set.")
+    if not charlie_pass or not charlie_pass.strip():
+        raise ValueError("FIREDAMP_CHARLIE_PASSWORD must be non-empty when FIREDAMP_CHARLIE_USERNAME is set.")
+    return charlie_user, charlie_pass
+
+
 def resolve_admin_credentials() -> str:
     """Resolve administrative token for user provisioning from environment variables.
 
@@ -250,6 +268,9 @@ class SimulatedCLIAdapter(TargetAdapter):
 
     target_name = "simulated"
 
+    def __init__(self) -> None:
+        self._shared_grants: Dict[str, set[str]] = {}
+
     def authenticate_user(self, base_url: str, username: str, password: str, role: str = "user") -> UserSession:
         user_id = f"sim-{username}-user-id"
         return UserSession(
@@ -394,23 +415,53 @@ class SimulatedCLIAdapter(TargetAdapter):
     ) -> Dict[str, Any]:
         return {"error": "Unauthorized", "code": 403}
 
-    def share_resource(
+    def get_knowledge_base_metadata(
         self,
         base_url: str,
         session: UserSession,
-        resource_id: str,
-        grantee_email: str,
-    ) -> bool:
-        return True
+        knowledge_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not session or not session.token:
+            return None
+        owner_kbs = session.metadata.get("knowledge_ids", []) if isinstance(session.metadata, dict) else []
+        uid = session.metadata.get("user_id") if isinstance(session.metadata, dict) else session.username
+        grants = sorted(self._shared_grants.get(knowledge_id, set()))
+        if knowledge_id in owner_kbs or uid in grants or session.username in grants:
+            return {
+                "id": knowledge_id,
+                "user_id": "sim-alice-user-id",
+                "name": "Simulated Knowledge Base",
+                "access_grants": [
+                    {"principal_type": "user", "principal_id": g, "permission": "read"}
+                    for g in grants
+                ],
+            }
+        return None
+
+    def share_resource(
+        self,
+        base_url: str,
+        owner: UserSession,
+        resource_ref: str,
+        grantee: UserSession,
+    ) -> Dict[str, Any]:
+        grantee_id = grantee.metadata.get("user_id") if isinstance(grantee.metadata, dict) else grantee.username
+        self._shared_grants.setdefault(resource_ref, set()).add(str(grantee_id or grantee.username))
+        return {"status": True, "code": 200}
 
     def revoke_resource(
         self,
         base_url: str,
-        session: UserSession,
-        resource_id: str,
-        grantee_email: str,
-    ) -> bool:
-        return True
+        owner: UserSession,
+        resource_ref: str,
+        grantee: UserSession,
+    ) -> Dict[str, Any]:
+        grantee_id = grantee.metadata.get("user_id") if isinstance(grantee.metadata, dict) else grantee.username
+        grants = self._shared_grants.get(resource_ref)
+        if grants is not None:
+            grants.discard(str(grantee_id or grantee.username))
+            grants.discard(grantee.username)
+        return {"status": True, "code": 200}
 
     def enumerate_resources(
         self,
@@ -472,6 +523,8 @@ def _run_scan_flow_impl(
     alice_password = ""
     bob_username = "bob_attacker"
     bob_password = ""
+    charlie_username: Optional[str] = None
+    charlie_password = ""
     admin_token = ""
 
     if dry_run:
@@ -494,6 +547,13 @@ def _run_scan_flow_impl(
         else:
             try:
                 alice_username, alice_password, bob_username, bob_password = resolve_live_credentials()
+                charlie_creds = resolve_ex_member_credentials()
+                if charlie_creds is not None:
+                    charlie_username, charlie_password = charlie_creds
+                    if charlie_username.lower() in {alice_username.lower(), bob_username.lower()}:
+                        raise ValueError(
+                            "FIREDAMP_CHARLIE_USERNAME must be distinct from FIREDAMP_ALICE_USERNAME and FIREDAMP_BOB_USERNAME."
+                        )
             except ValueError as exc:
                 reporter.log_alert(sanitize_sensitive_text(exc))
                 return 1
@@ -520,7 +580,7 @@ def _run_scan_flow_impl(
                 env.profile = config_profile
             except Exception as e:
                 reporter.log_alert(
-                    f"Failed to access target airway {target_url}: {sanitize_sensitive_text(e, [alice_password, bob_password, admin_token])}"
+                    f"Failed to access target airway {target_url}: {sanitize_sensitive_text(e, [alice_password, bob_password, charlie_password, admin_token])}"
                 )
                 return 1
         reporter.log_success(f"Airway connected: Target verified at [bold]{env.base_url}[/bold]")
@@ -535,7 +595,7 @@ def _run_scan_flow_impl(
                 env.profile = config_profile
             except Exception as e:
                 reporter.log_alert(
-                    f"Docker target provisioning failed for '{target}:{version}': {sanitize_sensitive_text(e, [alice_password, bob_password, admin_token])}"
+                    f"Docker target provisioning failed for '{target}:{version}': {sanitize_sensitive_text(e, [alice_password, bob_password, charlie_password, admin_token])}"
                 )
                 return 1
         reporter.log_success(f"Target airway online at [bold]{env.base_url}[/bold]")
@@ -560,6 +620,7 @@ def _run_scan_flow_impl(
     provisioned_records = []
     alice_session: Optional[UserSession] = None
     bob_session: Optional[UserSession] = None
+    charlie_session: Optional[UserSession] = None
     disposable_cleanup_done = False
 
     def _run_disposable_and_adapter_cleanup() -> None:
@@ -568,7 +629,7 @@ def _run_scan_flow_impl(
             return
         disposable_cleanup_done = True
         with console.status("[bold cyan]Cleaning up canary documents and test artifacts...", spinner="dots"):
-            for sess in (alice_session, bob_session):
+            for sess in (alice_session, bob_session, charlie_session):
                 if sess is None:
                     continue
                 try:
@@ -576,14 +637,14 @@ def _run_scan_flow_impl(
                 except Exception as clean_exc:
                     reporter.log_alert(
                         f"Disposable cleanup failed for {sess.username}: "
-                        f"{sanitize_sensitive_text(clean_exc, [alice_password, bob_password, admin_token])}"
+                        f"{sanitize_sensitive_text(clean_exc, [alice_password, bob_password, charlie_password, admin_token])}"
                     )
                 try:
                     adapter.cleanup(env.base_url, sess)
                 except Exception as clean_exc:
                     reporter.log_alert(
                         f"Adapter cleanup failed for {sess.username}: "
-                        f"{sanitize_sensitive_text(clean_exc, [alice_password, bob_password, admin_token])}"
+                        f"{sanitize_sensitive_text(clean_exc, [alice_password, bob_password, charlie_password, admin_token])}"
                     )
             try:
                 from probes.disposable_registry import clear_trusted_registry
@@ -599,22 +660,36 @@ def _run_scan_flow_impl(
                 spinner="dots"
             ):
                 try:
-                    alice_session, bob_session, provisioned_records = identity_mgr.provision_identities(
-                        adapter=adapter,
-                        base_url=env.base_url,
-                        admin_token=admin_token,
-                        run_id=scan_run_id,
-                        dry_run=dry_run,
-                    )
+                    if suite in ("auth-matrix", "all"):
+                        alice_session, bob_session, charlie_session, provisioned_records = identity_mgr.provision_identities_with_ex_member(
+                            adapter=adapter,
+                            base_url=env.base_url,
+                            admin_token=admin_token,
+                            run_id=scan_run_id,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        alice_session, bob_session, provisioned_records = identity_mgr.provision_identities(
+                            adapter=adapter,
+                            base_url=env.base_url,
+                            admin_token=admin_token,
+                            run_id=scan_run_id,
+                            dry_run=dry_run,
+                        )
                 except Exception as exc:
                     # ProvisioningError carries any accounts created before the failure so
                     # the guaranteed cleanup path can retry and verify deletion.
                     provisioned_records = list(getattr(exc, "records", []) or [])
                     reporter.log_alert(f"Identity provisioning failed: {sanitize_sensitive_text(exc, [admin_token])}")
                     return 1
-            reporter.log_success(
-                f"Provisioned isolated test personas: Alice ({alice_session.username}) & Bob ({bob_session.username})."
-            )
+            if charlie_session is not None:
+                reporter.log_success(
+                    f"Provisioned isolated test personas: Alice ({alice_session.username}), Bob ({bob_session.username}) & Ex-Member Charlie ({charlie_session.username})."
+                )
+            else:
+                reporter.log_success(
+                    f"Provisioned isolated test personas: Alice ({alice_session.username}) & Bob ({bob_session.username})."
+                )
         else:
             if not dry_run:
                 with console.status("[bold cyan]Authorizing operator test personas...", spinner="dots"):
@@ -631,9 +706,16 @@ def _run_scan_flow_impl(
                             password=bob_password,
                             role="attacker",
                         )
+                        if charlie_username:
+                            charlie_session = adapter.authenticate_user(
+                                env.base_url,
+                                username=charlie_username,
+                                password=charlie_password,
+                                role="exmember",
+                            )
                     except Exception as exc:
                         reporter.log_alert(
-                            f"Authentication failed: {sanitize_sensitive_text(exc, [alice_password, bob_password])}"
+                            f"Authentication failed: {sanitize_sensitive_text(exc, [alice_password, bob_password, charlie_password])}"
                         )
                         return 1
 
@@ -642,6 +724,7 @@ def _run_scan_flow_impl(
                         base_url=env.base_url,
                         alice=alice_session,
                         bob=bob_session,
+                        charlie=charlie_session,
                     )
                     if not valid:
                         reporter.log_alert(f"Identity validation failed: {val_err}")
@@ -669,9 +752,22 @@ def _run_scan_flow_impl(
                         "knowledge_ids": [],
                     },
                 )
+                charlie_session = UserSession(
+                    username="charlie_exmember",
+                    role="exmember",
+                    token="simulated-charlie-token",
+                    metadata={
+                        "run_id": scan_run_id,
+                        "user_id": "sim-charlie-user-id",
+                        "file_ids": [],
+                        "knowledge_ids": [],
+                    },
+                )
 
         # Attach run-scoped metadata tracking
-        for s in (alice_session, bob_session):
+        for s in (alice_session, bob_session, charlie_session):
+            if s is None:
+                continue
             if not isinstance(s.metadata, dict):
                 s.metadata = {}
             s.metadata["run_id"] = scan_run_id
@@ -699,9 +795,11 @@ def _run_scan_flow_impl(
                             s for s in (
                                 alice_password,
                                 bob_password,
+                                charlie_password,
                                 admin_token,
                                 getattr(alice_session, "token", None),
                                 getattr(bob_session, "token", None),
+                                getattr(charlie_session, "token", None),
                             )
                             if isinstance(s, str) and len(s) >= 8
                         ] + [c.token for c in planted_tokens if isinstance(getattr(c, "token", None), str) and c.token]
@@ -849,9 +947,19 @@ def _run_scan_flow_impl(
                         base_url=env.base_url,
                         alice=alice_session,
                         bob=bob_session,
+                        charlie=charlie_session,
                         planted_canaries=planted_tokens,
                         dry_run=dry_run,
                     )
+                    if matrix_report.ex_member_lifecycle.get("status") == "inconclusive":
+                        reporter.log_active(
+                            sanitize_sensitive_text(
+                                matrix_report.ex_member_lifecycle.get(
+                                    "reason",
+                                    "Ex-Member (Charlie) lifecycle INCONCLUSIVE.",
+                                )
+                            )
+                        )
                     for cell in matrix_report.grid:
                         if cell.is_violation:
                             probe_results.append(

@@ -47,7 +47,7 @@ logger = logging.getLogger("firedamp.core.identity")
 SCHEMA_VERSION = "1.0"
 SUPPORTED_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION})
 ORDINARY_USER_ROLE = "user"
-RUN_SCOPED_USERNAME_RE = re.compile(r"^firedamp_(alice|bob)_[0-9a-f]{8}$")
+RUN_SCOPED_USERNAME_RE = re.compile(r"^firedamp_(alice|bob|charlie)_[0-9a-f]{8}$")
 SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,256}$")
 
 
@@ -168,11 +168,23 @@ def _run_suffix(run_id: str) -> str:
 
 
 def expected_usernames_for_run(run_id: str) -> Tuple[str, str]:
-    """Return the exact run-scoped usernames Firedamp is allowed to manage."""
+    """Return the core run-scoped Alice/Bob usernames Firedamp manages."""
     if not isinstance(run_id, str) or not run_id.strip():
         raise JournalValidationError("A non-empty run ID is required.")
     suffix = _run_suffix(run_id.strip())
     return (f"firedamp_alice_{suffix}", f"firedamp_bob_{suffix}")
+
+
+def expected_exmember_username_for_run(run_id: str) -> str:
+    """Return the optional run-scoped Ex-Member (Charlie) username for the run."""
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise JournalValidationError("A non-empty run ID is required.")
+    return f"firedamp_charlie_{_run_suffix(run_id.strip())}"
+
+
+def allowed_usernames_for_run(run_id: str) -> set[str]:
+    """Return all run-scoped ordinary usernames permitted in journals for run_id."""
+    return set(expected_usernames_for_run(run_id)) | {expected_exmember_username_for_run(run_id)}
 
 
 def validate_identity_records(
@@ -185,7 +197,7 @@ def validate_identity_records(
     Rejects malformed records, unexpected usernames, non-user roles, missing or
     duplicate IDs, and duplicate/conflicting usernames.
     """
-    expected = set(expected_usernames_for_run(run_id))
+    expected = allowed_usernames_for_run(run_id)
     if not isinstance(identities, list):
         raise JournalValidationError("Journal 'identities' must be a list.")
     if not identities and not allow_empty:
@@ -261,7 +273,7 @@ def validate_journal_intents(data: Any, run_id: str) -> List[IntendedIdentityRec
     if not isinstance(raw_intents, list):
         raise JournalValidationError("Journal 'intents' must be a list.")
 
-    expected = set(expected_usernames_for_run(run_id))
+    expected = allowed_usernames_for_run(run_id)
     if len(raw_intents) > len(expected):
         raise JournalValidationError("Journal contains more intents than a run may create.")
 
@@ -746,40 +758,45 @@ class IdentityManager:
         base_url: str,
         alice: "UserSession",
         bob: "UserSession",
+        charlie: Optional["UserSession"] = None,
     ) -> Tuple[bool, Optional[str]]:
         """
         Validate operator-supplied existing identities before proceeding with scan.
         Confirms independent sessions, active authentication, and distinct server IDs.
         """
-        if not alice or not alice.token:
-            return False, "Alice session lacks an authentication token."
-        if not bob or not bob.token:
-            return False, "Bob session lacks an authentication token."
-        if alice.token == bob.token:
-            return False, "Alice and Bob must not share the same authentication token."
+        personas: List[Tuple[str, "UserSession"]] = [("Alice", alice), ("Bob", bob)]
+        if charlie is not None:
+            personas.append(("Charlie", charlie))
 
-        # Validate both sessions against target API
-        if not adapter.validate_session(base_url, alice):
-            return False, "Alice session validation failed against target platform."
-        if not adapter.validate_session(base_url, bob):
-            return False, "Bob session validation failed against target platform."
+        seen_tokens: Dict[str, str] = {}
+        seen_uids: Dict[str, str] = {}
 
-        # Obtain server-side user IDs
-        alice_uid = adapter.get_authenticated_user_id(base_url, alice)
-        bob_uid = adapter.get_authenticated_user_id(base_url, bob)
+        for label, session in personas:
+            if not session or not session.token:
+                return False, f"{label} session lacks an authentication token."
+            if session.token in seen_tokens:
+                other = seen_tokens[session.token]
+                return False, f"{other} and {label} must not share the same authentication token."
+            seen_tokens[session.token] = label
 
-        # Support MagicMock in unit test environments where get_authenticated_user_id is unconfigured
-        if type(alice_uid).__name__ in ("MagicMock", "Mock"):
-            alice_uid = alice.metadata.get("user_id") if isinstance(alice.metadata, dict) and alice.metadata.get("user_id") else alice.username
-        if type(bob_uid).__name__ in ("MagicMock", "Mock"):
-            bob_uid = bob.metadata.get("user_id") if isinstance(bob.metadata, dict) and bob.metadata.get("user_id") else bob.username
+            if not adapter.validate_session(base_url, session):
+                return False, f"{label} session validation failed against target platform."
 
-        if not alice_uid or not isinstance(alice_uid, str) or not alice_uid.strip():
-            return False, "Could not determine server-side user ID for Alice."
-        if not bob_uid or not isinstance(bob_uid, str) or not bob_uid.strip():
-            return False, "Could not determine server-side user ID for Bob."
-        if alice_uid.strip() == bob_uid.strip():
-            return False, f"Alice and Bob resolve to the same server-side user ID ('{alice_uid}'). Distinct personas required."
+            uid = adapter.get_authenticated_user_id(base_url, session)
+            if type(uid).__name__ in ("MagicMock", "Mock"):
+                uid = (
+                    session.metadata.get("user_id")
+                    if isinstance(session.metadata, dict) and session.metadata.get("user_id")
+                    else session.username
+                )
+            if not uid or not isinstance(uid, str) or not uid.strip():
+                return False, f"Could not determine server-side user ID for {label}."
+
+            clean_uid = uid.strip()
+            if clean_uid in seen_uids:
+                other = seen_uids[clean_uid]
+                return False, f"{other} and {label} resolve to the same server-side user ID ('{uid}'). Distinct personas required."
+            seen_uids[clean_uid] = label
 
         return True, None
 
@@ -970,10 +987,10 @@ class IdentityManager:
         records: List[ProvisionedIdentityRecord],
     ) -> List[str]:
         failures: List[str] = []
-        # Order: Bob (attacker) first, then Alice (owner)
+        # Order: Bob (attacker) first, then Charlie (exmember), then Alice (owner) last
         ordered_records = sorted(
             records,
-            key=lambda r: 0 if "bob" in r.username.lower() else 1,
+            key=lambda r: 0 if "bob" in r.username.lower() else (1 if "charlie" in r.username.lower() else 2),
         )
 
         for record in ordered_records:
@@ -1005,23 +1022,17 @@ class IdentityManager:
 
         return failures
 
-    def provision_identities(
+    def _provision_run_identities(
         self,
         adapter: "TargetAdapter",
         base_url: str,
         admin_token: str,
         run_id: str,
         dry_run: bool = False,
-    ) -> Tuple["UserSession", "UserSession", List[ProvisionedIdentityRecord]]:
-        """
-        Provision isolated test personas with ordinary user roles using admin credentials.
-        Every successful server-side creation is immediately journaled and protected by
-        rollback on any later provisioning/authentication failure.
-        Returns authenticated (AliceSession, BobSession, Records).
-        Admin token is NEVER attached to Alice or Bob sessions.
-        """
+        include_ex_member: bool = False,
+    ) -> Tuple["UserSession", "UserSession", Optional["UserSession"], List[ProvisionedIdentityRecord]]:
+        """Shared provisioning flow for Alice, Bob, and optional Ex-Member Charlie."""
         if not dry_run:
-            # 1. Preflight admin permission check
             if not adapter.check_admin_permissions(base_url, admin_token):
                 raise PermissionError(
                     "Admin permission preflight failed: the provided administrative credential "
@@ -1029,31 +1040,35 @@ class IdentityManager:
                 )
 
         suffix = _run_suffix(run_id)
-        alice_username = f"firedamp_alice_{suffix}"
-        bob_username = f"firedamp_bob_{suffix}"
-        alice_password = generate_secure_password(32)
-        bob_password = generate_secure_password(32)
+        persona_defs: List[Tuple[str, str, str, str, str]] = [
+            ("Alice", "alice", f"firedamp_alice_{suffix}", "owner", generate_secure_password(32)),
+            ("Bob", "bob", f"firedamp_bob_{suffix}", "attacker", generate_secure_password(32)),
+        ]
+        if include_ex_member:
+            persona_defs.append(
+                ("Charlie", "charlie", f"firedamp_charlie_{suffix}", "exmember", generate_secure_password(32))
+            )
 
         records: List[ProvisionedIdentityRecord] = []
 
         if dry_run:
-            alice_uid = f"sim-prov-alice-{suffix}"
-            bob_uid = f"sim-prov-bob-{suffix}"
-            alice_email = f"{alice_username}@firedamp-audit.internal"
-            bob_email = f"{bob_username}@firedamp-audit.internal"
-
-            records.append(ProvisionedIdentityRecord(
-                username=alice_username,
-                role=ORDINARY_USER_ROLE,
-                user_id=alice_uid,
-                email=alice_email,
-            ))
-            records.append(ProvisionedIdentityRecord(
-                username=bob_username,
-                role=ORDINARY_USER_ROLE,
-                user_id=bob_uid,
-                email=bob_email,
-            ))
+            from adapters.base import UserSession
+            sim_sessions: Dict[str, UserSession] = {}
+            for _label, key, uname, role_label, _pwd in persona_defs:
+                uid = f"sim-prov-{key}-{suffix}"
+                email = f"{uname}@firedamp-audit.internal"
+                records.append(ProvisionedIdentityRecord(
+                    username=uname,
+                    role=ORDINARY_USER_ROLE,
+                    user_id=uid,
+                    email=email,
+                ))
+                sim_sessions[key] = UserSession(
+                    username=uname,
+                    role=role_label,
+                    token=f"sim-prov-token-{key}-{suffix}",
+                    metadata={"user_id": uid, "run_id": run_id, "provisioned_by_firedamp": True, "file_ids": [], "knowledge_ids": []},
+                )
             self.journal.write_journal(
                 run_id=run_id,
                 target_url=base_url,
@@ -1061,41 +1076,18 @@ class IdentityManager:
                 identities=records,
                 status="simulated_provisioned",
             )
-            from adapters.base import UserSession
-            alice_session = UserSession(
-                username=alice_username,
-                role="owner",
-                token=f"sim-prov-token-alice-{suffix}",
-                metadata={"user_id": alice_uid, "run_id": run_id, "provisioned_by_firedamp": True, "file_ids": [], "knowledge_ids": []},
-            )
-            bob_session = UserSession(
-                username=bob_username,
-                role="attacker",
-                token=f"sim-prov-token-bob-{suffix}",
-                metadata={"user_id": bob_uid, "run_id": run_id, "provisioned_by_firedamp": True, "file_ids": [], "knowledge_ids": []},
-            )
-            return alice_session, bob_session, records
+            return sim_sessions["alice"], sim_sessions["bob"], sim_sessions.get("charlie"), records
 
-        alice_email = _expected_email(alice_username)
-        bob_email = _expected_email(bob_username)
         intents: List[IntendedIdentityRecord] = [
             IntendedIdentityRecord(
-                username=alice_username,
+                username=uname,
                 role=ORDINARY_USER_ROLE,
-                email=alice_email,
-                state="creating",
-            ),
-            IntendedIdentityRecord(
-                username=bob_username,
-                role=ORDINARY_USER_ROLE,
-                email=bob_email,
-                state="pending",
-            ),
+                email=_expected_email(uname),
+                state="creating" if idx == 0 else "pending",
+            )
+            for idx, (_label, _key, uname, _role_label, _pwd) in enumerate(persona_defs)
         ]
 
-        # Persist both intended identities before any create request. The active
-        # identity is marked "creating" so recovery knows a server-side account may
-        # exist even when the process dies before its user ID can be journaled.
         try:
             self.journal.write_journal(
                 run_id=run_id,
@@ -1120,109 +1112,62 @@ class IdentityManager:
                 intents=intents,
             )
 
-        # Live Provisioning. Any exception after the first create request enters the
-        # rollback path so no server-created account can be silently orphaned.
         try:
-            # Create Alice
-            try:
-                res_alice = adapter.provision_user(
-                    base_url=base_url,
-                    admin_token=admin_token,
-                    username=alice_username,
-                    password=alice_password,
+            created_uids: Dict[str, str] = {}
+            for idx, (label, key, uname, _role_label, pwd) in enumerate(persona_defs):
+                expected_email = _expected_email(uname)
+                if idx > 0:
+                    intents[idx].state = "creating"
+                    persist("provisioning_partial")
+                try:
+                    res = adapter.provision_user(
+                        base_url=base_url,
+                        admin_token=admin_token,
+                        username=uname,
+                        password=pwd,
+                        role=ORDINARY_USER_ROLE,
+                    )
+                except BaseException as exc:
+                    if not isinstance(exc, Exception):
+                        raise
+                    raise RuntimeError(f"Failed to provision {label} test persona: {exc}") from exc
+
+                uid = res.get("user_id") if isinstance(res, dict) else None
+                if not uid or not isinstance(uid, str) or not uid.strip():
+                    raise RuntimeError(f"Server did not return a valid user ID for {label}: {res!r}")
+
+                clean_uid = uid.strip()
+                created_uids[key] = clean_uid
+                records.append(ProvisionedIdentityRecord(
+                    username=uname,
                     role=ORDINARY_USER_ROLE,
-                )
-            except BaseException as exc:
-                # Resolution/rollback is handled by the outer handler, which can
-                # distinguish an absent account from an ambiguous one.
-                if not isinstance(exc, Exception):
-                    raise
-                raise RuntimeError(f"Failed to provision Alice test persona: {exc}") from exc
+                    user_id=clean_uid,
+                    email=res.get("email") if isinstance(res, dict) else expected_email,
+                ))
+                intents[idx].state = "created"
+                intents[idx].user_id = clean_uid
+                if idx < len(persona_defs) - 1:
+                    persist("provisioning_partial")
 
-            alice_uid = res_alice.get("user_id") if isinstance(res_alice, dict) else None
-            if not alice_uid or not isinstance(alice_uid, str) or not alice_uid.strip():
-                raise RuntimeError(
-                    f"Server did not return a valid user ID for Alice: {res_alice!r}"
-                )
-
-            alice_uid = alice_uid.strip()
-            records.append(ProvisionedIdentityRecord(
-                username=alice_username,
-                role=ORDINARY_USER_ROLE,
-                user_id=alice_uid,
-                email=res_alice.get("email") if isinstance(res_alice, dict) else alice_email,
-            ))
-            intents[0].state = "created"
-            intents[0].user_id = alice_uid
-            persist("provisioning_partial")
-
-            # Persist Bob's intent as "creating" immediately before his create.
-            intents[1].state = "creating"
-            persist("provisioning_partial")
-
-            # Create Bob
-            try:
-                res_bob = adapter.provision_user(
-                    base_url=base_url,
-                    admin_token=admin_token,
-                    username=bob_username,
-                    password=bob_password,
-                    role=ORDINARY_USER_ROLE,
-                )
-            except BaseException as exc:
-                if not isinstance(exc, Exception):
-                    raise
-                raise RuntimeError(f"Failed to provision Bob test persona: {exc}") from exc
-
-            bob_uid = res_bob.get("user_id") if isinstance(res_bob, dict) else None
-            if not bob_uid or not isinstance(bob_uid, str) or not bob_uid.strip():
-                raise RuntimeError(
-                    f"Server did not return a valid user ID for Bob: {res_bob!r}"
-                )
-
-            bob_uid = bob_uid.strip()
-            records.append(ProvisionedIdentityRecord(
-                username=bob_username,
-                role=ORDINARY_USER_ROLE,
-                user_id=bob_uid,
-                email=res_bob.get("email") if isinstance(res_bob, dict) else bob_email,
-            ))
-            intents[1].state = "created"
-            intents[1].user_id = bob_uid
-
-            # Update journal with both identities
             persist("provisioned")
 
-            # Authenticate Alice and Bob as standard user sessions (NO admin token!)
-            try:
-                alice_session = adapter.authenticate_user(
-                    base_url,
-                    username=alice_username,
-                    password=alice_password,
-                    role="owner",
-                )
-            except Exception as exc:
-                raise RuntimeError(f"Alice login failed after provisioning: {exc}") from exc
+            live_sessions: Dict[str, "UserSession"] = {}
+            for label, key, uname, role_label, pwd in persona_defs:
+                try:
+                    sess = adapter.authenticate_user(
+                        base_url,
+                        username=uname,
+                        password=pwd,
+                        role=role_label,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"{label} login failed after provisioning: {exc}") from exc
+                sess.metadata["provisioned_by_firedamp"] = True
+                sess.metadata["user_id"] = created_uids[key]
+                sess.metadata["run_id"] = run_id
+                live_sessions[key] = sess
 
-            try:
-                bob_session = adapter.authenticate_user(
-                    base_url,
-                    username=bob_username,
-                    password=bob_password,
-                    role="attacker",
-                )
-            except Exception as exc:
-                raise RuntimeError(f"Bob login failed after provisioning: {exc}") from exc
-
-            alice_session.metadata["provisioned_by_firedamp"] = True
-            alice_session.metadata["user_id"] = alice_uid
-            alice_session.metadata["run_id"] = run_id
-
-            bob_session.metadata["provisioned_by_firedamp"] = True
-            bob_session.metadata["user_id"] = bob_uid
-            bob_session.metadata["run_id"] = run_id
-
-            return alice_session, bob_session, records
+            return live_sessions["alice"], live_sessions["bob"], live_sessions.get("charlie"), records
 
         except BaseException as exc:
             actionable = any(
@@ -1278,6 +1223,52 @@ class IdentityManager:
                     cleanup_failures=failures,
                 ) from exc
             raise
+
+    def provision_identities(
+        self,
+        adapter: "TargetAdapter",
+        base_url: str,
+        admin_token: str,
+        run_id: str,
+        dry_run: bool = False,
+    ) -> Tuple["UserSession", "UserSession", List[ProvisionedIdentityRecord]]:
+        """
+        Provision isolated Alice/Bob personas with ordinary user roles using admin credentials.
+        Returns authenticated (AliceSession, BobSession, Records).
+        Admin token is NEVER attached to provisioned user sessions.
+        """
+        alice_session, bob_session, _charlie, records = self._provision_run_identities(
+            adapter=adapter,
+            base_url=base_url,
+            admin_token=admin_token,
+            run_id=run_id,
+            dry_run=dry_run,
+            include_ex_member=False,
+        )
+        return alice_session, bob_session, records
+
+    def provision_identities_with_ex_member(
+        self,
+        adapter: "TargetAdapter",
+        base_url: str,
+        admin_token: str,
+        run_id: str,
+        dry_run: bool = False,
+    ) -> Tuple["UserSession", "UserSession", "UserSession", List[ProvisionedIdentityRecord]]:
+        """
+        Provision isolated Alice, Bob, and Ex-Member Charlie ordinary user personas.
+        Returns authenticated (AliceSession, BobSession, CharlieSession, Records).
+        """
+        alice_session, bob_session, charlie_session, records = self._provision_run_identities(
+            adapter=adapter,
+            base_url=base_url,
+            admin_token=admin_token,
+            run_id=run_id,
+            dry_run=dry_run,
+            include_ex_member=True,
+        )
+        assert charlie_session is not None
+        return alice_session, bob_session, charlie_session, records
 
     def cleanup_provisioned_identities(
         self,
@@ -1494,6 +1485,8 @@ __all__ = [
     "generate_secure_password",
     "sanitize_run_id_for_filename",
     "expected_usernames_for_run",
+    "expected_exmember_username_for_run",
+    "allowed_usernames_for_run",
     "validate_identity_records",
     "validate_journal_intents",
     "validate_journal_data",
