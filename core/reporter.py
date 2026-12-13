@@ -124,6 +124,9 @@ class FiredampReporter:
         elif inconclusive_probes > 0 or total_executed == 0:
             index_score = 0.0
             status = "INCOMPLETE"
+        elif skipped_probes > 0:
+            index_score = 0.0
+            status = "PARTIAL"
         else:
             index_score = 0.0
             status = "CLEAR"
@@ -162,17 +165,11 @@ class FiredampReporter:
 
     def render_summary(self, summary: AuditSummary) -> None:
         self.console.print("\n")
-        if summary.status == "CLEAR":
+        if summary.status == "CLEAR" and summary.skipped_probes == 0 and summary.inconclusive_probes == 0:
             panel_content = Text()
             panel_content.append("[+] AIRWAY SECURE // 0.0 ppm FIREDAMP\n", style="bold green")
             panel_content.append(f"Firedamp Index: {summary.firedamp_index} / 100.0 [NOMINAL]\n", style="bold white")
-            if summary.skipped_probes > 0:
-                panel_content.append(
-                    f"Executed probes clean ({summary.clean_probes} clean, {summary.skipped_probes} skipped due to unmet preconditions).",
-                    style="yellow",
-                )
-            else:
-                panel_content.append("All canary cages intact. No leaks detected in tested channels.", style="green")
+            panel_content.append("All canary cages intact. No leaks detected in tested channels.", style="green")
 
             status_panel = Panel(
                 panel_content,
@@ -180,7 +177,26 @@ class FiredampReporter:
                 border_style="green",
                 padding=(1, 2)
             )
-        elif summary.status == "INCOMPLETE":
+        elif summary.status == "PARTIAL" or (summary.status == "CLEAR" and summary.skipped_probes > 0 and summary.inconclusive_probes == 0):
+            panel_content = Text()
+            panel_content.append("[!] PARTIAL SCAN COVERAGE (SKIPPED PROBES)\n", style="bold yellow")
+            panel_content.append(
+                f"Executed: {summary.total_probes_executed} | Clean: {summary.clean_probes} | "
+                f"Skipped: {summary.skipped_probes}\n",
+                style="bold white",
+            )
+            panel_content.append(
+                f"Executed probes were clean ({summary.clean_probes} clean, {summary.skipped_probes} skipped due to unmet preconditions); "
+                "partial coverage prevents a full CLEAR guarantee.",
+                style="yellow",
+            )
+            status_panel = Panel(
+                panel_content,
+                title="[bold yellow]ATMOSPHERIC TELEMETRY REPORT // PARTIAL COVERAGE[/bold yellow]",
+                border_style="yellow",
+                padding=(1, 2),
+            )
+        elif summary.status == "INCOMPLETE" or (summary.status == "CLEAR" and summary.inconclusive_probes > 0):
             panel_content = Text()
             panel_content.append("[!] INCOMPLETE OR INCONCLUSIVE SCAN COVERAGE\n", style="bold yellow")
             panel_content.append(
@@ -270,11 +286,20 @@ class FiredampReporter:
                 f"{len(preconds)} active precondition(s)",
                 f"[bold cyan]{vdb}:{mt}[/bold cyan]"
             )
+        if summary.status == "GAS DETECTED" or summary.firedamp_index > 0:
+            index_status_cell = "[bold red][🚨] GAS DETECTED[/bold red]"
+        elif summary.status == "INCOMPLETE" or (summary.status == "CLEAR" and summary.inconclusive_probes > 0):
+            index_status_cell = "[bold yellow][!] INCOMPLETE[/bold yellow]"
+        elif summary.status == "PARTIAL" or (summary.status == "CLEAR" and summary.skipped_probes > 0 and summary.inconclusive_probes == 0):
+            index_status_cell = "[bold yellow][!] PARTIAL[/bold yellow]"
+        else:
+            index_status_cell = "[bold green][+] AIRWAY SAFE[/bold green]"
+
         table.add_row(
             "Firedamp Index",
             "Composite Risk Exposure",
             f"{summary.firedamp_index} / 100.0",
-            "[bold red][🚨] GAS DETECTED[/bold red]" if summary.firedamp_index > 0 else "[bold green][+] AIRWAY SAFE[/bold green]"
+            index_status_cell,
         )
 
         self.console.print(table)
@@ -350,6 +375,10 @@ class FiredampReporter:
             self.console.print(
                 f"[bold red][🚨] Authorization Matrix Failure: {report.total_violations} unauthorized boundary bypass(es) detected![/bold red]\n"
             )
+        elif getattr(report, "inconclusive_count", 0) > 0 or not getattr(report, "passed", True):
+            self.console.print(
+                f"[bold yellow][!] Authorization Matrix Incomplete: {getattr(report, 'inconclusive_count', 0)} inconclusive cell(s); full boundary enforcement not verified.[/bold yellow]\n"
+            )
         else:
             self.console.print(
                 "[bold green][+] Authorization Matrix Verified: All unauthorized and unauthenticated replays successfully enforced.[/bold green]\n"
@@ -368,10 +397,10 @@ class FiredampReporter:
         if summary.status == "CLEAR" and summary.skipped_probes == 0:
             status_icon = "✅"
             index_badge = "✅ AIRWAY CLEAR"
-        elif summary.status == "CLEAR" and summary.skipped_probes > 0:
+        elif summary.status == "PARTIAL" or (summary.status == "CLEAR" and summary.skipped_probes > 0):
             status_icon = "⚠️"
             index_badge = "⚠️ PARTIAL (SKIPPED PROBES)"
-        elif summary.status == "INCOMPLETE":
+        elif summary.status == "INCOMPLETE" or (summary.status == "CLEAR" and summary.inconclusive_probes > 0):
             status_icon = "⚠️"
             index_badge = "⚠️ INCOMPLETE"
         else:

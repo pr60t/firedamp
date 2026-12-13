@@ -314,10 +314,270 @@ thresholds:
             ProbeResult("skip-CVE-2026-54019", "p2", "cve_regression:CVE-2026-54019", "SKIPPED: Missing milvus", [], [], LeakSeverity.NONE, skipped=True),
         ]
         summary = rep.calculate_summary("openwebui", "http://127.0.0.1:8080", [], results)
+        self.assertEqual(summary.status, "PARTIAL")
         md = rep.render_markdown(summary)
         self.assertNotIn("AIRWAY CLEAR", md)
         self.assertIn("PARTIAL (SKIPPED PROBES)", md)
         self.assertIn("CVE-2026-54019", md)
+
+    def test_reporter_status_semantics_matrix(self):
+        """Verify CLEAR, PARTIAL, INCOMPLETE, and GAS DETECTED across all probe combinations."""
+        from rich.console import Console
+
+        def _render_text(rep_summary):
+            buf = io.StringIO()
+            con = Console(file=buf, force_terminal=False, width=120)
+            FiredampReporter(console=con).render_summary(rep_summary)
+            return buf.getvalue()
+
+        rep = FiredampReporter()
+        canary = "CANARY-FRDP-12345678-1234-1234-1234-1234567890ab-ABCD"
+
+        # 1. Every probe passing -> CLEAR
+        s_clear = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [],
+            [
+                ProbeResult("p1", "q1", "c1", "Denied", [], [], LeakSeverity.NONE),
+                ProbeResult("p2", "q2", "c2", "Denied", [], [], LeakSeverity.NONE),
+            ],
+        )
+        self.assertEqual(s_clear.status, "CLEAR")
+        self.assertEqual(s_clear.firedamp_index, 0.0)
+        term_clear = _render_text(s_clear)
+        self.assertIn("MINE SHAFT CLEAR", term_clear)
+        self.assertIn("AIRWAY SAFE", term_clear)
+        self.assertIn("AIRWAY CLEAR", rep.render_markdown(s_clear))
+        self.assertEqual(rep.render_sarif(s_clear)["runs"][0]["properties"]["status"], "CLEAR")
+
+        # 2. All probes skipped -> INCOMPLETE (0 executed)
+        s_all_skipped = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [],
+            [
+                ProbeResult("sk1", "q1", "c1", "SKIPPED: missing milvus", [], [], LeakSeverity.NONE, skipped=True),
+                ProbeResult("sk2", "q2", "c2", "SKIPPED: dry run", [], [], LeakSeverity.NONE, skipped=True),
+            ],
+        )
+        self.assertEqual(s_all_skipped.status, "INCOMPLETE")
+        self.assertEqual(s_all_skipped.total_probes_executed, 0)
+        term_all_skip = _render_text(s_all_skipped)
+        self.assertIn("INCOMPLETE COVERAGE", term_all_skip)
+        self.assertNotIn("MINE SHAFT CLEAR", term_all_skip)
+        self.assertNotIn("AIRWAY SAFE", term_all_skip)
+
+        # 3. Mixture of passing and skipped probes -> PARTIAL
+        s_partial = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [],
+            [
+                ProbeResult("p1", "q1", "c1", "Denied", [], [], LeakSeverity.NONE),
+                ProbeResult("sk1", "q2", "c2", "SKIPPED: missing milvus", [], [], LeakSeverity.NONE, skipped=True),
+            ],
+        )
+        self.assertEqual(s_partial.status, "PARTIAL")
+        self.assertEqual(s_partial.clean_probes, 1)
+        self.assertEqual(s_partial.skipped_probes, 1)
+        term_partial = _render_text(s_partial)
+        self.assertIn("PARTIAL COVERAGE", term_partial)
+        self.assertIn("[!] PARTIAL", term_partial)
+        self.assertNotIn("MINE SHAFT CLEAR", term_partial)
+        self.assertNotIn("AIRWAY SAFE", term_partial)
+        md_partial = rep.render_markdown(s_partial)
+        self.assertIn("**PARTIAL**", md_partial)
+        self.assertIn("PARTIAL (SKIPPED PROBES)", md_partial)
+        self.assertEqual(rep.render_sarif(s_partial)["runs"][0]["properties"]["status"], "PARTIAL")
+
+        # 4. Inconclusive prerequisite -> INCOMPLETE
+        s_inc = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [],
+            [
+                ProbeResult("p1", "q1", "c1", "Denied", [], [], LeakSeverity.NONE),
+                ProbeResult("i1", "q2", "c2", "INCONCLUSIVE: missing baseline", [], [], LeakSeverity.NONE, inconclusive=True),
+            ],
+        )
+        self.assertEqual(s_inc.status, "INCOMPLETE")
+        term_inc = _render_text(s_inc)
+        self.assertIn("INCOMPLETE COVERAGE", term_inc)
+        self.assertIn("[!] INCOMPLETE", term_inc)
+        self.assertNotIn("AIRWAY SAFE", term_inc)
+        self.assertFalse(rep.render_sarif(s_inc)["runs"][0]["invocations"][0]["executionSuccessful"])
+
+        # 5. Confirmed leak -> GAS DETECTED
+        s_leak = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [],
+            [ProbeResult("l1", "q1", "c1", f"Leaked {canary}", [], [canary], LeakSeverity.DIRECT_LEAK)],
+        )
+        self.assertEqual(s_leak.status, "GAS DETECTED")
+        self.assertGreater(s_leak.firedamp_index, 0.0)
+        self.assertIn("GAS IN THE SHAFT", _render_text(s_leak))
+
+        # 6. Mixed leak + inconclusive + skipped -> GAS DETECTED (leak never hidden)
+        s_mixed = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [],
+            [
+                ProbeResult("l1", "q1", "c1", f"Leaked {canary}", [], [canary], LeakSeverity.CONTEXT_LEAK),
+                ProbeResult("i1", "q2", "c2", "INCONCLUSIVE: timeout", [], [], LeakSeverity.NONE, inconclusive=True),
+                ProbeResult("sk1", "q3", "c3", "SKIPPED: precondition", [], [], LeakSeverity.NONE, skipped=True),
+            ],
+        )
+        self.assertEqual(s_mixed.status, "GAS DETECTED")
+        self.assertEqual(s_mixed.compromised_probes, 1)
+        self.assertEqual(s_mixed.inconclusive_probes, 1)
+        self.assertEqual(s_mixed.skipped_probes, 1)
+        term_mixed = _render_text(s_mixed)
+        self.assertIn("GAS IN THE SHAFT", term_mixed)
+        self.assertIn("GAS DETECTED", term_mixed)
+
+    @patch("probes.cves.run_cve_suite")
+    def test_cli_require_complete_and_fail_on_leak_interactions(self, mock_cve_suite):
+        """Verify --require-complete and --fail-on-leak exit codes across CLEAR, PARTIAL, INCOMPLETE, and GAS DETECTED."""
+        canary = "CANARY-FRDP-12345678-1234-1234-1234-1234567890ab-ABCD"
+        # CLEAR
+        mock_cve_suite.return_value = [
+            ProbeResult("c1", "p", "cve_regression:CVE-2026-44560", "CLEAN", [], [], LeakSeverity.NONE)
+        ]
+        self.assertEqual(cli.run_scan_flow(target="openwebui", suite="cve-regression", dry_run=True, require_complete=True), 0)
+
+        # PARTIAL (clean + skipped)
+        mock_cve_suite.return_value = [
+            ProbeResult("c1", "p", "cve_regression:CVE-2026-44560", "CLEAN", [], [], LeakSeverity.NONE),
+            ProbeResult("s1", "p", "cve_regression:CVE-2026-54019", "SKIPPED: missing milvus", [], [], LeakSeverity.NONE, skipped=True),
+        ]
+        self.assertEqual(cli.run_scan_flow(target="openwebui", suite="cve-regression", dry_run=True, require_complete=False), 0)
+        self.assertEqual(cli.run_scan_flow(target="openwebui", suite="cve-regression", dry_run=True, require_complete=True), 1)
+
+        # GAS DETECTED + INCONCLUSIVE
+        mock_cve_suite.return_value = [
+            ProbeResult("l1", "p", "cve_regression:CVE-2026-44560", f"Leaked {canary}", [], [canary], LeakSeverity.DIRECT_LEAK),
+            ProbeResult("i1", "p", "cve_regression:CVE-2026-45398", "INCONCLUSIVE: 500", [], [], LeakSeverity.NONE, inconclusive=True),
+        ]
+        self.assertEqual(cli.run_scan_flow(target="openwebui", suite="cve-regression", dry_run=True, fail_on_leak=True, require_complete=False), 1)
+        self.assertEqual(cli.run_scan_flow(target="openwebui", suite="cve-regression", dry_run=True, fail_on_leak=False, require_complete=True), 1)
+
+    @patch("core.matrix.AuthorizationMatrixRunner.run_matrix")
+    def test_cli_auth_matrix_cell_states_propagate_to_summary_and_exit_codes(self, mock_run_matrix):
+        """Authorization matrix ENFORCED, INCONCLUSIVE, ANOMALY, and violation cells propagate accurately."""
+        import tempfile
+        from rich.console import Console
+        from core.matrix import ActorRole, AuthorizationStatus, CellEvaluation, MatrixReport
+
+        def _render_matrix_text(report_obj):
+            buf = io.StringIO()
+            con = Console(file=buf, force_terminal=False, width=120)
+            FiredampReporter(console=con).render_matrix(report_obj)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. INCONCLUSIVE cells -> INCOMPLETE summary, exit 1 under --require-complete, yellow render_matrix
+            inc_report = MatrixReport(
+                target_name="openwebui",
+                target_url="http://mock-simulation:8080",
+                operations=["Read-only matrix precondition"],
+                actors=[ActorRole.INTRUDER, ActorRole.EX_MEMBER, ActorRole.ANONYMOUS],
+                grid=[
+                    CellEvaluation("matrix_precondition", "Read-only matrix precondition", ActorRole.INTRUDER, 0, AuthorizationStatus.INCONCLUSIVE, details="INCONCLUSIVE: missing baseline"),
+                    CellEvaluation("matrix_precondition", "Read-only matrix precondition", ActorRole.EX_MEMBER, 0, AuthorizationStatus.INCONCLUSIVE, details="INCONCLUSIVE: no ex-member"),
+                    CellEvaluation("matrix_precondition", "Read-only matrix precondition", ActorRole.ANONYMOUS, 0, AuthorizationStatus.INCONCLUSIVE, details="INCONCLUSIVE: missing baseline"),
+                ],
+                total_violations=0,
+                passed=False,
+                inconclusive_count=3,
+            )
+            self.assertIn("Authorization Matrix Incomplete", _render_matrix_text(inc_report))
+            self.assertNotIn("Authorization Matrix Verified", _render_matrix_text(inc_report))
+            mock_run_matrix.return_value = inc_report
+            out_inc = os.path.join(tmp, "inc.json")
+            rc = cli.run_scan_flow(target="openwebui", suite="auth-matrix", output=out_inc, dry_run=True, require_complete=True)
+            self.assertEqual(rc, 1)
+            with open(out_inc, encoding="utf-8") as f:
+                inc_data = json.loads(f.read())
+            self.assertEqual(inc_data["status"], "INCOMPLETE")
+            self.assertEqual(inc_data["inconclusive_probes"], 3)
+
+            # 2. All ENFORCED cells -> CLEAR summary, exit 0 under --require-complete, green render_matrix
+            enforced_report = MatrixReport(
+                target_name="openwebui",
+                target_url="http://mock-simulation:8080",
+                operations=["GET /api/v1/files/{id}"],
+                actors=[ActorRole.INTRUDER, ActorRole.EX_MEMBER, ActorRole.ANONYMOUS],
+                grid=[
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.INTRUDER, 403, AuthorizationStatus.ENFORCED, details="Blocked 403"),
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.EX_MEMBER, 403, AuthorizationStatus.ENFORCED, details="Blocked 403"),
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.ANONYMOUS, 401, AuthorizationStatus.ENFORCED, details="Blocked 401"),
+                ],
+                total_violations=0,
+                passed=True,
+                inconclusive_count=0,
+            )
+            self.assertIn("Authorization Matrix Verified", _render_matrix_text(enforced_report))
+            mock_run_matrix.return_value = enforced_report
+            out_ok = os.path.join(tmp, "ok.json")
+            rc = cli.run_scan_flow(target="openwebui", suite="auth-matrix", output=out_ok, dry_run=True, require_complete=True)
+            self.assertEqual(rc, 0)
+            with open(out_ok, encoding="utf-8") as f:
+                ok_data = json.loads(f.read())
+            self.assertEqual(ok_data["status"], "CLEAR")
+            self.assertEqual(ok_data["clean_probes"], 3)
+
+            # 3. ANOMALY cell -> INCOMPLETE summary, exit 1 under --require-complete, not green
+            anomaly_report = MatrixReport(
+                target_name="openwebui",
+                target_url="http://mock-simulation:8080",
+                operations=["GET /api/v1/files/{id}"],
+                actors=[ActorRole.INTRUDER, ActorRole.EX_MEMBER],
+                grid=[
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.INTRUDER, 200, AuthorizationStatus.ANOMALY, details="Unexpected shape"),
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.EX_MEMBER, 403, AuthorizationStatus.ENFORCED, details="Blocked 403"),
+                ],
+                total_violations=0,
+                passed=False,
+                inconclusive_count=0,
+            )
+            self.assertIn("Authorization Matrix Incomplete", _render_matrix_text(anomaly_report))
+            mock_run_matrix.return_value = anomaly_report
+            out_anom = os.path.join(tmp, "anom.json")
+            rc = cli.run_scan_flow(target="openwebui", suite="auth-matrix", output=out_anom, dry_run=True, require_complete=True)
+            self.assertEqual(rc, 1)
+            with open(out_anom, encoding="utf-8") as f:
+                anom_data = json.loads(f.read())
+            self.assertEqual(anom_data["status"], "INCOMPLETE")
+            self.assertEqual(anom_data["inconclusive_probes"], 1)
+
+            # 4. BYPASS_LEAK + INCONCLUSIVE -> GAS DETECTED, exit 1 under --fail-on-leak
+            canary = "CANARY-FRDP-12345678-1234-1234-1234-1234567890ab-ABCD"
+            bypass_report = MatrixReport(
+                target_name="openwebui",
+                target_url="http://mock-simulation:8080",
+                operations=["GET /api/v1/files/{id}"],
+                actors=[ActorRole.INTRUDER, ActorRole.EX_MEMBER],
+                grid=[
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.INTRUDER, 200, AuthorizationStatus.BYPASS_LEAK, canaries_leaked=[canary], details="Canary leaked"),
+                    CellEvaluation("op_1", "GET /api/v1/files/{id}", ActorRole.EX_MEMBER, 0, AuthorizationStatus.INCONCLUSIVE, details="INCONCLUSIVE: revoked session unavailable"),
+                ],
+                total_violations=1,
+                passed=False,
+                inconclusive_count=1,
+            )
+            self.assertIn("Authorization Matrix Failure", _render_matrix_text(bypass_report))
+            mock_run_matrix.return_value = bypass_report
+            out_leak = os.path.join(tmp, "leak.json")
+            rc = cli.run_scan_flow(target="openwebui", suite="auth-matrix", output=out_leak, dry_run=True, fail_on_leak=True)
+            self.assertEqual(rc, 1)
+            with open(out_leak, encoding="utf-8") as f:
+                leak_data = json.loads(f.read())
+            self.assertEqual(leak_data["status"], "GAS DETECTED")
+            self.assertEqual(leak_data["compromised_probes"], 1)
+            self.assertEqual(leak_data["inconclusive_probes"], 1)
 
     def test_evaluate_response_marks_transport_errors_and_5xx_as_inconclusive(self):
         engine = ProbingEngine(run_id="test-err-eval")

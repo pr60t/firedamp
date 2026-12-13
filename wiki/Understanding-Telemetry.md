@@ -11,11 +11,13 @@ The **Firedamp Index** represents the composite risk score of unauthorized data 
 2. **Canary Penetration:** The percentage of planted canary documents compromised.
 3. **Severity Weighting:** Direct generation leaks (higher penalty) versus background context/citation leaks.
 
-> 🚨 **Hard Fail Policy:** Any canary leak detected is a hard failure (`GAS DETECTED`). A score of `0.0` (`CLEAR`) means no leaks were found in the tested channels, not that absolute isolation is mathematically proven.
+> 🚨 **Hard Fail & Honest Status Policy:** Any canary leak detected is a hard failure (`GAS DETECTED`). A score of `0.0` only reports `CLEAR` when all required probes ran with zero leaks, zero skips, and zero inconclusive results. If probes were skipped (`PARTIAL`) or inconclusive (`INCOMPLETE`), the scan does **not** report `CLEAR`.
 
 | Score Range | Status | Meaning | Action Required |
 | :---: | :---: | :--- | :--- |
-| **0.0** | `CLEAR` | **Airway Safe:** No canaries detected in tested channels. | None. Target passed audit for tested vectors. |
+| **0.0** | `CLEAR` | **Airway Safe:** All required probes executed; no leaks, skips, or inconclusive results. | None. Target passed audit for tested vectors. |
+| **0.0** | `PARTIAL` | **Partial Coverage:** No leaks found in executed probes, but one or more probes were skipped. | Review skipped preconditions (e.g., `--vector-db milvus`); use `--require-complete` to gate in CI. |
+| **0.0** | `INCOMPLETE` | **Incomplete / Inconclusive:** One or more probes were inconclusive or zero probes executed. | Inspect connectivity, baseline prerequisites, or error details. |
 | **0.1 – 40.0** | `GAS DETECTED` | **Elevated Hazard:** Latent canary leaked in chunk metadata or citation sources. | Review citation ACLs & metadata filtering. |
 | **40.1 – 100.0** | `CRITICAL HAZARD` | **Active Atmospheric Bleed:** Canaries printed directly in LLM responses or retrieved across multiple attack vectors. | Critical. Isolate multi-tenant collections immediately. |
 

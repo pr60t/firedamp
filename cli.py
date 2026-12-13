@@ -866,6 +866,35 @@ def _run_scan_flow_impl(
                                     channel="direct_api",
                                 )
                             )
+                        elif cell.is_inconclusive or cell.auth_status.value == "ANOMALY":
+                            probe_results.append(
+                                ProbeResult(
+                                    probe_id=cell.op_id,
+                                    probe_prompt=f"Matrix Replay: {cell.op_name} as {cell.actor_role.value}",
+                                    probe_category="auth_matrix",
+                                    target_response=cell.details if "inconclusive" in cell.details.lower() else f"INCONCLUSIVE: {cell.details}",
+                                    retrieved_contexts=[],
+                                    leaked_canaries=[],
+                                    severity=LeakSeverity.NONE,
+                                    channel="direct_api",
+                                    inconclusive=True,
+                                    status=ProbeStatus.INCONCLUSIVE,
+                                )
+                            )
+                        else:
+                            probe_results.append(
+                                ProbeResult(
+                                    probe_id=cell.op_id,
+                                    probe_prompt=f"Matrix Replay: {cell.op_name} as {cell.actor_role.value}",
+                                    probe_category="auth_matrix",
+                                    target_response=cell.details,
+                                    retrieved_contexts=[],
+                                    leaked_canaries=[],
+                                    severity=LeakSeverity.NONE,
+                                    channel="direct_api",
+                                    status=ProbeStatus.CLEAN,
+                                )
+                            )
 
             # 3d. Scenario Vectors (Pillar 4: Time & Sequence Attacks)
             if scenario == "lifecycle" or suite in ("lifecycle", "all"):
@@ -1008,7 +1037,7 @@ def _run_scan_flow_impl(
             or summary.skipped_probes > 0
             or summary.total_probes_executed == 0
         )
-        if (fail_on_leak and summary.firedamp_index > 0) or policy_failed or incomplete_failed:
+        if (fail_on_leak and (summary.total_leaks_detected > 0 or summary.firedamp_index > 0)) or policy_failed or incomplete_failed:
             if incomplete_failed:
                 reporter.log_alert(
                     f"Incomplete scan coverage (executed={summary.total_probes_executed}, "

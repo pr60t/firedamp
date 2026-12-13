@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] (Preparing 0.2.1)
 
 ### Fixed
+- **Honest Reporter Status Semantics (`core/reporter.py`, `cli.py`)**: Replaced `CLEAR` output on skipped scans with explicit four-state reporting (`CLEAR`, `PARTIAL`, `INCOMPLETE`, `GAS DETECTED`) across JSON, Markdown, SARIF, and Rich terminal panels; ensured confirmed leaks are never masked by partial/incomplete probes; propagated `auth-matrix` `ENFORCED` and `INCONCLUSIVE`/`ANOMALY` cells into `AuditSummary` and `--require-complete` enforcement.
 - **Single-Source Version & Installer Alignment (`core/__init__.py`, `pyproject.toml`, `cli.py`, `core/reporter.py`, `core/target.py`, `install.sh`)**: Set `core.__version__ = "0.2.1"` with dynamic PEP 621 metadata in `pyproject.toml`; updated `firedamp version`, SARIF `semanticVersion`, `RemoteTargetManager` health-check `User-Agent`, `README.md`, and `wiki/` installation docs to resolve dynamically and target `0.2.1` (matching the `0.2.x` no-`v` tag convention); updated `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) to fail clearly when a requested ref cannot be obtained and preserve upgrade guidance for `v0.1.0`/`0.2.0`.
 
 ## [0.2.0] - 2026-12-13

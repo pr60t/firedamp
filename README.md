@@ -40,7 +40,7 @@ In multi-tenant AI and RAG platforms (such as Open WebUI), documents and vector 
 Firedamp automates non-weaponized behavioral security testing across the retrieval and ingestion lifecycle:
 1. **Plants High-Entropy Canaries**: Seeds verifiable synthetic canary tokens (`CANARY-FRDP-...`) into a data owner's private scope (**Alice**).
 2. **Executes Adversarial Probes**: Fires unprivileged retrieval queries, direct API calls, and mutation requests as an unauthorized tenant (**Bob**).
-3. **Classifies Telemetry**: Detects token bleed in chat completions, citation metadata, or direct vector responses, producing an explicit per-probe verdict (`CLEAN`, `COMPROMISED`, `INCONCLUSIVE`, or `SKIPPED`) and a composite **Firedamp Index** (0.0 to 100.0). Note that `0.0` with `INCOMPLETE` status indicates unverified or skipped probes rather than full coverage.
+3. **Classifies Telemetry**: Detects token bleed in chat completions, citation metadata, or direct vector responses, producing an explicit per-probe verdict (`CLEAN`, `COMPROMISED`, `INCONCLUSIVE`, or `SKIPPED`), a scan-level status (`CLEAR`, `PARTIAL`, `INCOMPLETE`, or `GAS DETECTED`), and a composite **Firedamp Index** (0.0 to 100.0). `PARTIAL` indicates skipped probes with no leaks; `INCOMPLETE` indicates inconclusive prerequisites or zero executed probes; neither reports `CLEAR`.
 
 ---
 
