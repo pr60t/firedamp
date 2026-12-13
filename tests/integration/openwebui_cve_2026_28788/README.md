@@ -158,3 +158,9 @@ Outputs:
    - If server metadata is missing or mismatched, aborts with `INCONCLUSIVE`.
 4. **Authorized Cleanup:**
    - Only issues `DELETE` requests if the resource was provisioned by the current run and verified to belong to Alice.
+
+---
+
+## 6. Extended Multi-CVE Differential Lab
+
+For the extended isolated Docker lab covering all four Tier-1 CVEs (`CVE-2026-28788`, `CVE-2026-44560`, `CVE-2026-45398`, and `CVE-2026-54019` with Milvus multitenancy and deterministic local LLM/embeddings), see [`../openwebui_cve_lab/README.md`](../openwebui_cve_lab/README.md).

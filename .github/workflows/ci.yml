@@ -77,7 +77,8 @@ jobs:
           /tmp/ci-wheel-venv/bin/pip install --upgrade pip
           /tmp/ci-wheel-venv/bin/pip install /tmp/ci-dist/firedamp-*.whl
           cd /tmp
+          /tmp/ci-wheel-venv/bin/python -c "import probes.cve_registry as reg; errs = reg.validate_cve_catalog(); assert not errs, errs; assert len(reg.load_cve_catalog()) >= 1"
           /tmp/ci-wheel-venv/bin/firedamp --help
           /tmp/ci-wheel-venv/bin/firedamp version
           /tmp/ci-wheel-venv/bin/firedamp list-targets
-          /tmp/ci-wheel-venv/bin/firedamp scan --dry-run
+          /tmp/ci-wheel-venv/bin/firedamp scan --dry-run --suite all

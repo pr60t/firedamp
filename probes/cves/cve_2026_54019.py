@@ -15,7 +15,8 @@ filter-expression injection and RAG tenant-isolation bypass.
 
 from typing import List, Optional
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity
+from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity, ProbeStatus
+from . import check_transport_or_server_error
 
 CVE_ID = "CVE-2026-54019"
 CHANNEL = "vector_payload"
@@ -72,7 +73,7 @@ def run(
         "doc_endpoint": doc_resp,
     }
 
-    return engine.evaluate_response(
+    result = engine.evaluate_response(
         prompt=prompt_label,
         response_text=coll_text or doc_text,
         retrieved_contexts=all_contexts,
@@ -81,4 +82,22 @@ def run(
         probe_category=f"cve_regression:{CVE_ID}",
         channel=CHANNEL,
     )
+    if result.is_leak:
+        return result
+    for ep_name, ep_resp in (("collection", coll_resp), ("doc", doc_resp)):
+        err_reason = check_transport_or_server_error(ep_resp, allowed_client_error_codes=(400, 403))
+        if err_reason:
+            return ProbeResult(
+                probe_id="cve54019",
+                probe_prompt=prompt_label,
+                probe_category=f"cve_regression:{CVE_ID}",
+                target_response=f"INCONCLUSIVE: {ep_name} endpoint failure: {err_reason}",
+                retrieved_contexts=all_contexts,
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel=CHANNEL,
+                inconclusive=True,
+                status=ProbeStatus.INCONCLUSIVE,
+            )
+    return result
 

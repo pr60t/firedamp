@@ -33,7 +33,8 @@ In modern multi-tenant AI platforms (like Open WebUI), proprietary documents oft
 
 | Resource | Description |
 | :--- | :--- |
-| **[CVE-2026-28788 Integration Lab](https://github.com/pr60t/firedamp/blob/main/tests/integration/openwebui_cve_2026_28788/README.md)** | Step-by-step reproduction harness, Docker compose files, and scripts. |
+| **[Multi-CVE Live Differential Lab](https://github.com/pr60t/firedamp/blob/main/tests/integration/openwebui_cve_lab/README.md)** | Isolated 4-CVE Docker Compose harness, Milvus multitenancy stack, and provenance verifier. |
+| **[CVE-2026-28788 Integration Lab](https://github.com/pr60t/firedamp/blob/main/tests/integration/openwebui_cve_2026_28788/README.md)** | Legacy single-CVE reproduction harness, Docker compose files, and offline simulations. |
 | **[Sanitized Evidence Bundles](https://github.com/pr60t/firedamp/tree/main/tests/integration/openwebui_cve_2026_28788/evidence)** | Historical and offline simulation test evidence runs with cryptographic manifests. |
 | **[Audit Index & Status Supplement](https://github.com/pr60t/firedamp/blob/main/docs/audits/README.md)** | Reconciled historical audit register and dated CVE live-validation status. |
 | **[CVE Forensic Catalog Audit (CVE_AUDIT.md)](https://github.com/pr60t/firedamp/blob/main/CVE_AUDIT.md)** | Historical 21-vulnerability breakdown and misattribution audit (2026-11-18). |

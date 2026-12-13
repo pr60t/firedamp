@@ -18,8 +18,11 @@ To validate that Firedamp's non-weaponized behavioral probes faithfully detect p
 1. **`openwebui:v0.8.5`**: Vulnerable to write-side batch file overwrite (CVE-2026-28788), direct vector query bypass (CVE-2026-44560), and raw UUID prefix bypass (CVE-2026-45398).
 2. **`openwebui:v0.8.6`**: Patched CVE-2026-28788. Remains vulnerable to CVE-2026-44560 and CVE-2026-45398.
 3. **`openwebui:v0.9.0`**: Patched CVE-2026-44560. Remains vulnerable to raw UUID bypass (CVE-2026-45398).
-4. **`openwebui:v0.9.5`**: Patched CVE-2026-45398. Vulnerable to Milvus boolean filter injection (CVE-2026-54019) when running under shared multitenancy.
+4. **`openwebui:v0.9.5`**: Patched CVE-2026-45398 (read-side controls and `process/files/batch` write-side HTTP 403). Vulnerable to Milvus boolean filter injection (CVE-2026-54019) when running under shared multitenancy.
 5. **`openwebui:v0.9.6`**: Patched baseline across all Tier-1 CVEs.
+
+> [!NOTE]
+> **CVE-2026-45398 Write-Side Differential Coverage (`v0.9.4` vs `v0.9.5`):** Alongside the 5 canonical ladder milestones above, `python3 tests/benchmark_ladder.py` also executes an explicit `v0.9.4` (`COMPROMISED` via `POST /api/v1/retrieval/process/files/batch` + owner readback) versus `v0.9.5` (`CLEAN`, HTTP 403) write-side check, verifying `overwrite_resource()` execution counts and intact Alice baseline content and KB membership on both versions.
 
 ---
 

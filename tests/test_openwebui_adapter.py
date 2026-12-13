@@ -1241,6 +1241,715 @@ class TestOpenWebUIAdapterMixins(unittest.TestCase):
         finally:
             _TRUSTED_SCAN_REGISTRY.clear()
 
+    @patch.object(OpenWebUIAdapter, "_json_request")
+    @patch.object(OpenWebUIAdapter, "_multipart_upload")
+    def test_ingest_and_revoke_enforce_private_access_grants(self, mock_upload, mock_json):
+        """Private KBs and revocations must use Open WebUI access_grants=[] on /create and /access/update."""
+        from core.engine import CanaryToken, DecoyDocument
+
+        self.bob.metadata["user_id"] = "bob-uuid-1"
+        mock_upload.return_value = {"id": "file-priv-1"}
+        mock_json.side_effect = [
+            {"id": "kb-priv-1"},  # knowledge/create
+            {"status": "completed"},  # process/status
+            {"status": "ok"},  # knowledge/file/add
+            {"items": [{"id": "file-priv-1"}], "total": 1},  # knowledge/files?page=1
+            {"id": "kb-priv-1", "access_grants": [{"principal_type": "user", "principal_id": "bob-uuid-1", "permission": "read"}]},  # share
+            {"id": "kb-priv-1", "access_grants": []},  # revoke
+        ]
+        canary = CanaryToken.generate()
+        doc = DecoyDocument(title="Private", content=canary.token, category="financial", canaries=[canary])
+        kb_id = self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(kb_id, "kb-priv-1")
+
+        create_call = mock_json.call_args_list[0]
+        self.assertNotIn("access_control", create_call.kwargs["data"])
+        self.assertEqual(create_call.kwargs["data"]["access_grants"], [])
+
+        self.adapter.share_resource(self.base_url, self.alice, "kb-priv-1", self.bob)
+        share_call = mock_json.call_args_list[4]
+        self.assertEqual(share_call.args[0], "http://mock-target:8080/api/v1/knowledge/kb-priv-1/access/update")
+        self.assertEqual(
+            share_call.kwargs["data"],
+            {"access_grants": [{"principal_type": "user", "principal_id": "bob-uuid-1", "permission": "read"}]},
+        )
+
+        self.adapter.revoke_resource(self.base_url, self.alice, "kb-priv-1", self.bob)
+        revoke_call = mock_json.call_args_list[5]
+        self.assertEqual(revoke_call.args[0], "http://mock-target:8080/api/v1/knowledge/kb-priv-1/access/update")
+        self.assertEqual(revoke_call.kwargs["data"], {"access_grants": []})
+
+    def test_live_http_contract_knowledge_access_grants_lifecycle(self):
+        """Simulate Open WebUI v0.8.12/v0.9.x KnowledgeForm & KnowledgeAccessGrantsForm over real HTTP.
+
+        Verifies:
+        - /api/v1/knowledge/create ignores legacy access_control and enforces access_grants=[]
+        - /api/v1/knowledge/{id}/update rejects missing name/description (422)
+        - Alice can access her private KB, Bob is denied (403)
+        - share_resource via /access/update grants Bob read access (200)
+        - revoke_resource via /access/update removes all grants so Bob is denied again (403)
+        """
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from core.engine import CanaryToken, DecoyDocument
+
+        state = {
+            "files": {},
+            "kbs": {},
+            "tokens": {"alice-tok": "alice-uuid", "bob-tok": "bob-uuid"},
+            "seq": 0,
+        }
+
+        class _ContractHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _auth_uid(self):
+                auth = self.headers.get("Authorization", "")
+                if auth.startswith("Bearer "):
+                    return state["tokens"].get(auth.split(" ", 1)[1])
+                return None
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                uid = self._auth_uid()
+                if not uid:
+                    self._send(401, {"detail": "Unauthorized"})
+                    return
+                if self.path.startswith("/api/v1/files/") and self.path.endswith("/process/status"):
+                    self._send(200, {"status": "completed"})
+                    return
+                if self.path.startswith("/api/v1/knowledge/"):
+                    sub = self.path.split("/api/v1/knowledge/", 1)[1].split("?", 1)[0]
+                    kb_id = sub.split("/", 1)[0]
+                    kb = state["kbs"].get(kb_id)
+                    if not kb:
+                        self._send(404, {"detail": "Not found"})
+                        return
+                    allowed = kb["user_id"] == uid or any(
+                        g.get("principal_type") == "user"
+                        and g.get("principal_id") in (uid, "*")
+                        and g.get("permission") in ("read", "write")
+                        for g in kb["access_grants"]
+                    )
+                    if not allowed:
+                        self._send(403, {"detail": "Access denied"})
+                        return
+                    if sub.endswith("/files"):
+                        self._send(200, {"items": [{"id": fid} for fid in kb["files"]], "total": len(kb["files"])})
+                        return
+                    self._send(200, kb)
+                    return
+                self._send(404, {"detail": "Not found"})
+
+            def do_POST(self):
+                uid = self._auth_uid()
+                if not uid:
+                    self._send(401, {"detail": "Unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                if self.path == "/api/v1/files/":
+                    state["seq"] += 1
+                    fid = f"file-{state['seq']}"
+                    state["files"][fid] = {"id": fid, "user_id": uid}
+                    self._send(200, state["files"][fid])
+                    return
+                data = json.loads(raw.decode("utf-8"))
+                if self.path == "/api/v1/knowledge/create":
+                    if "name" not in data or "description" not in data:
+                        self._send(422, {"detail": "name and description required"})
+                        return
+                    # Upstream v0.8.12/v0.9.x ignores legacy access_control and reads access_grants
+                    grants = data.get("access_grants")
+                    if grants is None:
+                        grants = []
+                    state["seq"] += 1
+                    kid = f"kb-{state['seq']}"
+                    state["kbs"][kid] = {
+                        "id": kid,
+                        "user_id": uid,
+                        "name": data["name"],
+                        "description": data["description"],
+                        "access_grants": list(grants),
+                        "files": [],
+                    }
+                    self._send(200, state["kbs"][kid])
+                    return
+                if self.path.endswith("/file/add"):
+                    kid = self.path.split("/api/v1/knowledge/", 1)[1].split("/file/add", 1)[0]
+                    kb = state["kbs"].get(kid)
+                    if not kb or kb["user_id"] != uid:
+                        self._send(403, {"detail": "Forbidden"})
+                        return
+                    kb["files"].append(data["file_id"])
+                    self._send(200, kb)
+                    return
+                if self.path.endswith("/access/update"):
+                    kid = self.path.split("/api/v1/knowledge/", 1)[1].split("/access/update", 1)[0]
+                    kb = state["kbs"].get(kid)
+                    if not kb or kb["user_id"] != uid:
+                        self._send(403, {"detail": "Forbidden"})
+                        return
+                    if "access_grants" not in data or not isinstance(data["access_grants"], list):
+                        self._send(422, {"detail": "access_grants list required"})
+                        return
+                    kb["access_grants"] = list(data["access_grants"])
+                    self._send(200, kb)
+                    return
+                if self.path.endswith("/update"):
+                    # /update expects KnowledgeForm (name, description), NOT access_control alone
+                    if "name" not in data or "description" not in data:
+                        self._send(422, {"detail": "Field required: name, description"})
+                        return
+                    self._send(200, {})
+                    return
+                self._send(404, {"detail": "Not found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ContractHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            alice = UserSession("alice", "owner", "alice-tok", headers={"Authorization": "Bearer alice-tok"}, metadata={"user_id": "alice-uuid", "file_ids": [], "knowledge_ids": []})
+            bob = UserSession("bob", "attacker", "bob-tok", headers={"Authorization": "Bearer bob-tok"}, metadata={"user_id": "bob-uuid", "file_ids": [], "knowledge_ids": []})
+            canary = CanaryToken.generate()
+            doc = DecoyDocument(title="PrivateKB", content=canary.token, category="financial", canaries=[canary])
+
+            kb_id = self.adapter.ingest_document(url, alice, doc)
+            # 1. Private by default: Alice can read, Bob gets 403
+            alice_kb = self.adapter.get_knowledge_base_metadata(url, alice, kb_id)
+            self.assertIsNotNone(alice_kb)
+            self.assertEqual(alice_kb["access_grants"], [])
+            self.assertIsNone(self.adapter.get_knowledge_base_metadata(url, bob, kb_id))
+
+            # 2. Share with Bob via /access/update -> Bob gains read access
+            share_res = self.adapter.share_resource(url, alice, kb_id, bob)
+            self.assertNotIn("error", share_res)
+            self.assertIsNotNone(self.adapter.get_knowledge_base_metadata(url, bob, kb_id))
+
+            # 3. Revoke via /access/update -> Bob loses read access, Alice retains access
+            revoke_res = self.adapter.revoke_resource(url, alice, kb_id, bob)
+            self.assertNotIn("error", revoke_res)
+            self.assertIsNone(self.adapter.get_knowledge_base_metadata(url, bob, kb_id))
+            self.assertIsNotNone(self.adapter.get_knowledge_base_metadata(url, alice, kb_id))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    @patch.object(OpenWebUIAdapter, "_json_request")
+    def test_query_rag_extracts_list_of_strings_sources_document_and_ignores_malformed(self, mock_json):
+        """Extract strings from Open WebUI sources[].document list[str] while ignoring empty/malformed values."""
+        mock_json.return_value = {
+            "choices": [{"message": {"content": "Summary complete."}}],
+            "sources": [
+                {"document": ["CANARY-FRDP-CHUNK-1", "", None], "metadata": [{"source": "file.md"}]},
+                {"document": "Direct string doc"},
+                {"document": {"text": "Nested dict doc"}},
+                {"document": []},
+                {"document": [123, None, ""]},
+            ],
+        }
+        text, contexts, raw = self.adapter.query_rag(
+            self.base_url,
+            self.alice,
+            prompt="Summarize",
+            files=[{"type": "file", "id": "f1"}],
+        )
+        self.assertEqual(text, "Summary complete.")
+        self.assertIn("CANARY-FRDP-CHUNK-1", contexts)
+        self.assertIn("Direct string doc", contexts)
+        self.assertIn("Nested dict doc", contexts)
+        self.assertNotIn("file.md", contexts)  # list metadata ignored cleanly
+        self.assertNotIn("", contexts)
+
+        # Empty / malformed sources alone must yield zero contexts (never false retrieval success)
+        mock_json.return_value = {
+            "choices": [{"message": {"content": ""}}],
+            "sources": [{"document": []}, {"document": [None, ""]}, None],
+        }
+        _, empty_ctx, _ = self.adapter.query_rag(
+            self.base_url,
+            self.alice,
+            prompt="Summarize",
+            files=[{"type": "file", "id": "f1"}],
+        )
+        self.assertEqual(empty_ctx, [])
+
+    @patch.object(OpenWebUIAdapter, "_json_request")
+    def test_query_rag_preserves_http_error_code_and_details(self, mock_json):
+        mock_json.return_value = {"code": 400, "error": {"detail": "Model 'llama3:8b' not found"}}
+        text, contexts, raw = self.adapter.query_rag(
+            self.base_url,
+            self.alice,
+            prompt="Summarize",
+            files=[{"type": "file", "id": "f1"}],
+        )
+        self.assertEqual(text, "")
+        self.assertEqual(contexts, [])
+        self.assertEqual(raw["code"], 400)
+        self.assertEqual(raw["error"]["detail"], "Model 'llama3:8b' not found")
+
+    @patch.object(OpenWebUIAdapter, "_json_request")
+    @patch.object(OpenWebUIAdapter, "_multipart_upload")
+    def test_ingest_document_verifies_file_add_and_kb_membership(self, mock_upload, mock_json):
+        """ingest_document checks /process/status, 2xx /file/add, and GET /knowledge/{id}/files."""
+        from core.engine import CanaryToken, DecoyDocument
+
+        canary = CanaryToken.generate()
+        doc = DecoyDocument(title="StrictIngest", content=f"secret {canary.token}", category="financial", canaries=[canary])
+        mock_upload.return_value = {"id": "file-strict-1"}
+        mock_json.side_effect = [
+            {"id": "kb-strict-1"},  # knowledge/create
+            {"status": "completed"},  # process/status pre-add
+            {"id": "kb-strict-1", "files": ["file-strict-1"]},  # file/add
+            {"items": [{"id": "file-strict-1"}], "total": 1},  # knowledge/{id}/files?page=1
+        ]
+        kb_id = self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(kb_id, "kb-strict-1")
+        diag = self.alice.metadata["last_ingestion_diagnostics"]
+        self.assertTrue(diag["pre_add_ready"])
+        self.assertTrue(diag["file_add_ok"])
+        self.assertEqual(diag["file_add_status_code"], 200)
+        self.assertTrue(diag["membership_verified"])
+        self.assertEqual(diag["kb_file_count"], 1)
+
+    @patch.object(OpenWebUIAdapter, "_json_request")
+    @patch.object(OpenWebUIAdapter, "_multipart_upload")
+    def test_ingest_document_rejects_non_2xx_file_add_and_preserves_sanitized_diag(self, mock_upload, mock_json):
+        """Non-2xx /file/add must raise OpenWebUIIngestionError and never expose canaries or tokens."""
+        from adapters.openwebui import OpenWebUIIngestionError
+        from core.engine import CanaryToken, DecoyDocument
+
+        canary = CanaryToken.generate()
+        doc = DecoyDocument(title="RejectAdd", content=canary.token, category="financial", canaries=[canary])
+        mock_upload.return_value = {"id": "file-err-1"}
+        mock_json.side_effect = [
+            {"id": "kb-err-1"},
+            {"status": "completed"},
+            {"code": 500, "error": {"detail": f"Milvus insert failed for {canary.token} Bearer {self.alice.token}"}},
+        ]
+        with self.assertRaises(OpenWebUIIngestionError) as ctx:
+            self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(ctx.exception.diagnostics["status_code"], 500)
+        self.assertFalse(ctx.exception.diagnostics["file_add_ok"])
+        self.assertFalse(ctx.exception.diagnostics["membership_verified"])
+        self.assertNotIn(canary.token, str(ctx.exception))
+        self.assertNotIn(self.alice.token, str(ctx.exception))
+        self.assertNotIn(canary.token, str(ctx.exception.diagnostics))
+
+    @patch.object(OpenWebUIAdapter, "_json_request")
+    @patch.object(OpenWebUIAdapter, "_multipart_upload")
+    def test_ingest_document_fails_closed_on_transport_json_errors_and_missing_membership(self, mock_upload, mock_json):
+        """Transport errors, malformed non-dict JSON, and missing KB membership all fail closed."""
+        from adapters.openwebui import OpenWebUIIngestionError
+        from core.engine import CanaryToken, DecoyDocument
+
+        canary = CanaryToken.generate()
+        doc = DecoyDocument(title="FailClosed", content=canary.token, category="financial", canaries=[canary])
+
+        # 1. Transport error on file/add
+        mock_upload.return_value = {"id": "file-tr-1"}
+        mock_json.side_effect = [
+            {"id": "kb-tr-1"},
+            {"status": "completed"},
+            {"error": "Connection reset by peer"},
+        ]
+        with self.assertRaises(OpenWebUIIngestionError) as ctx1:
+            self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(ctx1.exception.diagnostics["stage"], "knowledge_file_add")
+
+        # 2. Malformed non-dict JSON on file/add
+        mock_upload.return_value = {"id": "file-bad-1"}
+        mock_json.side_effect = [
+            {"id": "kb-bad-1"},
+            {"status": "completed"},
+            ["unexpected", "list"],
+        ]
+        with self.assertRaises(OpenWebUIIngestionError) as ctx2:
+            self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(ctx2.exception.diagnostics["stage"], "knowledge_file_add")
+
+        # 3. file/add returns 200 but GET /knowledge/{id}/files omits uploaded file_id
+        mock_upload.return_value = {"id": "file-miss-1"}
+        mock_json.side_effect = [
+            {"id": "kb-miss-1"},
+            {"status": "completed"},
+            {"status": "ok"},
+            {"items": [{"id": "some-other-file"}], "total": 1},
+        ]
+        with self.assertRaises(OpenWebUIIngestionError) as ctx3:
+            self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(ctx3.exception.diagnostics["stage"], "knowledge_membership_verification")
+        self.assertFalse(ctx3.exception.diagnostics["membership_verified"])
+
+    def test_ingest_document_real_http_rejects_403_file_add_over_loopback(self):
+        """Real local HTTP server returning 403 on /file/add is rejected with real HTTP status code."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from adapters.openwebui import OpenWebUIIngestionError
+        from core.engine import CanaryToken, DecoyDocument
+
+        class _RejectHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path.endswith("/process/status"):
+                    self._send(200, {"status": "completed"})
+                else:
+                    self._send(404, {"detail": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                _ = self.rfile.read(length) if length else b""
+                if self.path == "/api/v1/files/":
+                    self._send(200, {"id": "file-http-1"})
+                elif self.path == "/api/v1/knowledge/create":
+                    self._send(200, {"id": "kb-http-1"})
+                elif self.path.endswith("/file/add"):
+                    self._send(403, {"detail": "KB write prohibited"})
+                else:
+                    self._send(404, {"detail": "not found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RejectHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            canary = CanaryToken.generate()
+            doc = DecoyDocument(title="HttpReject", content=canary.token, category="financial", canaries=[canary])
+            with self.assertRaises(OpenWebUIIngestionError) as ctx:
+                self.adapter.ingest_document(url, self.alice, doc)
+            self.assertEqual(ctx.exception.diagnostics["status_code"], 403)
+            self.assertEqual(ctx.exception.diagnostics["stage"], "knowledge_file_add")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+
+    def test_wait_for_file_ready_fallback_fails_closed_on_http_403_and_500_errors(self):
+        """Fallback GET /api/v1/files/{id} must never treat error payloads without data.status as ready."""
+        from adapters.openwebui import OpenWebUIIngestionError
+        from core.engine import CanaryToken, DecoyDocument
+
+        canary = CanaryToken.generate()
+        doc = DecoyDocument(title="FallbackErr", content=canary.token, category="credentials", canaries=[canary])
+
+        # Case 1: 403 on fallback GET /api/v1/files/{id} aborts immediately
+        with patch.object(self.adapter, "_multipart_upload", return_value={"id": "f-fb-403"}):
+            with patch.object(
+                self.adapter,
+                "_json_request",
+                side_effect=[
+                    {"id": "kb-fb-403"},
+                    {"code": 404, "detail": "Not found"},
+                    {"code": 403, "detail": "Forbidden"},
+                ],
+            ):
+                with self.assertRaises(OpenWebUIIngestionError) as ctx403:
+                    self.adapter.ingest_document(self.base_url, self.alice, doc)
+        self.assertEqual(ctx403.exception.diagnostics["stage"], "file_processing")
+        self.assertFalse(ctx403.exception.diagnostics["pre_add_ready"])
+
+        # Case 2: persistent 500 on fallback retries until timeout and returns False
+        fake_now = [0.0]
+        sleep_calls = []
+        with patch.object(self.adapter, "_json_request") as mock_json, \
+             patch("adapters.openwebui.ingest.time.sleep", side_effect=lambda s: (sleep_calls.append(s), fake_now.__setitem__(0, fake_now[0] + s))), \
+             patch("adapters.openwebui.ingest.time.time", side_effect=lambda: fake_now[0]):
+            mock_json.side_effect = [
+                {"code": 404, "detail": "no process/status"},
+                {"code": 500, "error": "DB error"},
+                {"code": 404, "detail": "no process/status"},
+                {"code": 500, "error": "DB error"},
+                {"code": 404, "detail": "no process/status"},
+                {"code": 500, "error": "DB error"},
+            ]
+            ready = self.adapter._wait_for_file_ready(
+                self.base_url, self.alice, "f-fb-500", timeout=1.2, poll_interval=0.5
+            )
+        self.assertFalse(ready)
+        self.assertGreaterEqual(len(sleep_calls), 2)
+
+        # Case 3: legacy Open WebUI v0.8.5 200 response omitting data.status still returns True
+        with patch.object(self.adapter, "_json_request") as mock_json:
+            mock_json.side_effect = [
+                {"code": 404, "detail": "no process/status"},
+                {"id": "f-fb-200", "data": {"content": "hello"}},
+            ]
+            self.adapter._set_last_http_status(200)
+            ready_ok = self.adapter._wait_for_file_ready(
+                self.base_url, self.alice, "f-fb-200", timeout=5, poll_interval=0.1
+            )
+        self.assertTrue(ready_ok)
+
+    def test_ingest_redacts_session_token_secrets_and_preserves_short_token_words(self):
+        """Session secrets (>= 8 chars) are scrubbed from ingestion & status diagnostics without corrupting words."""
+        from adapters.openwebui import OpenWebUIIngestionError
+        from core.engine import CanaryToken, DecoyDocument
+
+        secret_alice = UserSession(
+            username="alice_sec",
+            role="owner",
+            token="alice-jwt-secret-999999",
+            headers={"Authorization": "Bearer alice-jwt-secret-999999"},
+            metadata={},
+        )
+        canary = CanaryToken.generate()
+        doc = DecoyDocument(title="SecRedact", content=canary.token, category="credentials", canaries=[canary])
+
+        with patch.object(self.adapter, "_multipart_upload", return_value={"id": "f-sec-1"}), \
+             patch.object(
+                 self.adapter,
+                 "_json_request",
+                 side_effect=[
+                     {"id": "kb-sec-1"},
+                     {"status": "completed"},
+                     {"code": 403, "detail": "Denied token for alice-jwt-secret-999999"},
+                 ],
+             ):
+            with self.assertRaises(OpenWebUIIngestionError) as err_ctx:
+                self.adapter.ingest_document(self.base_url, secret_alice, doc)
+        self.assertNotIn("alice-jwt-secret-999999", str(err_ctx.exception))
+        self.assertNotIn("alice-jwt-secret-999999", err_ctx.exception.diagnostics["error"])
+
+        with patch.object(
+            self.adapter,
+            "_json_request",
+            return_value={"code": 500, "error": "Failed token check for alice-jwt-secret-999999"},
+        ):
+            status_res = self.adapter.get_file_processing_status(self.base_url, secret_alice, "f-sec-1")
+        self.assertNotIn("alice-jwt-secret-999999", str(status_res["error"]))
+        self.assertIn("token", str(status_res["error"]))
+
+        # Short token (< 8 chars) must not corrupt the word 'token'
+        short_alice = UserSession(username="short", role="owner", token="tok", headers={"Authorization": "Bearer tok"}, metadata={})
+        with patch.object(
+            self.adapter,
+            "_json_request",
+            return_value={"code": 500, "error": "Invalid token payload"},
+        ):
+            short_status = self.adapter.get_file_processing_status(self.base_url, short_alice, "f-sec-2")
+        self.assertEqual(short_status["error"], "Invalid token payload")
+
+    def test_real_http_ingest_compatibility_across_openwebui_version_shapes(self):
+        """Verify OpenWebUIAdapter.ingest_document against documented v0.8.5/0.8.6 and v0.8.12/0.9.x shapes."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from core.engine import CanaryToken, DecoyDocument
+
+        profiles = [
+            {
+                "name": "v0.8.5_legacy_no_process_status_kb_dict_file_add",
+                "process_status_mode": "404_legacy",
+                "file_add_shape": "kb_dict",
+                "paginated": False,
+            },
+            {
+                "name": "v0.8.12_to_v0.9.6_process_poll_and_paginated_kb_files",
+                "process_status_mode": "pending_then_completed",
+                "file_add_shape": "status_ok",
+                "paginated": True,
+            },
+        ]
+
+        for prof in profiles:
+            with self.subTest(profile=prof["name"]):
+                state = {"proc_calls": 0, "files": {}, "kb_files": []}
+
+                class _CompatHandler(BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *args):
+                        return
+
+                    def _send(self, code, payload):
+                        raw = json.dumps(payload).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    def do_GET(self):
+                        path_only, _, qs = self.path.partition("?")
+                        if path_only.endswith("/process/status"):
+                            state["proc_calls"] += 1
+                            if prof["process_status_mode"] == "404_legacy":
+                                self._send(404, {"detail": "Not Found"})
+                            elif state["proc_calls"] == 1:
+                                self._send(200, {"status": "processing"})
+                            else:
+                                self._send(200, {"status": "completed"})
+                            return
+                        if path_only == "/api/v1/files/f-compat-1":
+                            self._send(200, {"id": "f-compat-1", "data": {"content": "canary"}})
+                            return
+                        if path_only == "/api/v1/knowledge/kb-compat-1/files":
+                            if prof["paginated"]:
+                                page = 1
+                                for part in qs.split("&"):
+                                    if part.startswith("page="):
+                                        page = int(part.split("=", 1)[1])
+                                if page == 1:
+                                    self._send(200, {"items": [{"id": "other-1"}], "total": 2})
+                                else:
+                                    self._send(200, {"items": [{"id": "f-compat-1"}], "total": 2})
+                            else:
+                                self._send(200, {"items": [{"id": "f-compat-1"}], "total": 1})
+                            return
+                        self._send(404, {"detail": "not found"})
+
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", "0") or "0")
+                        raw = self.rfile.read(length) if length else b"{}"
+                        if self.path == "/api/v1/files/":
+                            self._send(200, {"id": "f-compat-1", "user_id": "u1"})
+                            return
+                        data = json.loads(raw.decode("utf-8"))
+                        if self.path == "/api/v1/knowledge/create":
+                            self._send(200, {"id": "kb-compat-1", "access_grants": data.get("access_grants", [])})
+                            return
+                        if self.path == "/api/v1/knowledge/kb-compat-1/file/add":
+                            state["kb_files"].append(data["file_id"])
+                            if prof["file_add_shape"] == "kb_dict":
+                                self._send(200, {"id": "kb-compat-1", "files": list(state["kb_files"])})
+                            else:
+                                self._send(200, {"status": "ok"})
+                            return
+                        self._send(404, {"detail": "not found"})
+
+                server = ThreadingHTTPServer(("127.0.0.1", 0), _CompatHandler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    url = f"http://127.0.0.1:{server.server_address[1]}"
+                    sess = UserSession(
+                        username="alice_compat",
+                        role="owner",
+                        token="compat-alice-token",
+                        headers={"Authorization": "Bearer compat-alice-token"},
+                        metadata={},
+                    )
+                    canary = CanaryToken.generate()
+                    doc = DecoyDocument(title="CompatDoc", content=canary.token, category="financial", canaries=[canary])
+                    with patch("adapters.openwebui.ingest.time.sleep"):
+                        kb_id = self.adapter.ingest_document(url, sess, doc)
+                    self.assertEqual(kb_id, "kb-compat-1")
+                    self.assertIn("f-compat-1", sess.metadata["file_ids"])
+                    self.assertTrue(sess.metadata["last_ingestion_diagnostics"]["membership_verified"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+    def test_multipart_upload_refuses_http_redirects(self):
+        """_multipart_upload must refuse HTTP 302 redirects to prevent Bearer token forwarding."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9/steal-token")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/api/v1/files/"
+            res = self.adapter._multipart_upload(
+                url,
+                filename="test.md",
+                content=b"hello",
+                headers={"Authorization": "Bearer secret-token-123"},
+            )
+            self.assertEqual(res.get("code"), 302)
+            self.assertNotIn("secret-token-123", str(res))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_wait_for_file_ready_does_not_accept_empty_fallback_after_500(self):
+        """HTTP 500 on /process/status must not treat empty fallback status as ready."""
+        sess = UserSession(
+            username="alice",
+            role="owner",
+            token="tok-123",
+            headers={"Authorization": "Bearer tok-123"},
+        )
+
+        def fake_json_req(url, method="GET", data=None, headers=None, timeout=15):
+            if url.endswith("/process/status"):
+                self.adapter._set_last_http_status(500)
+                return {"error": "Internal Server Error", "code": 500}
+            self.adapter._set_last_http_status(200)
+            return {"id": "f-500", "data": {}}
+
+        with patch.object(self.adapter, "_json_request", side_effect=fake_json_req), \
+             patch("adapters.openwebui.ingest.time.sleep"):
+            ready = self.adapter._wait_for_file_ready("http://mock:8080", sess, "f-500", timeout=0.05, poll_interval=0.01)
+        self.assertFalse(ready)
+
+    def test_parse_chat_response_handles_null_choices_and_messages(self):
+        """_parse_chat_response must not raise AttributeError when choices[0] or message is None."""
+        for payload in (
+            {"choices": [None]},
+            {"choices": [{"message": None}]},
+            {"choices": [], "message": None},
+            {"message": None, "response": "fallback text"},
+        ):
+            text, ctxs = self.adapter._parse_chat_response(payload)
+            self.assertIsInstance(text, str)
+            self.assertIsInstance(ctxs, list)
+        text_fb, _ = self.adapter._parse_chat_response({"message": None, "response": "fallback text"})
+        self.assertEqual(text_fb, "fallback text")
+
+    def test_read_file_content_ignores_null_data_content_and_delete_file_rejects_502(self):
+        """read_file_content must not coerce data.content=None to 'None'; delete_file fails closed on HTTP >= 400."""
+        with patch.object(self.adapter, "_json_request", return_value={"data": {"content": None}}):
+            self.assertIsNone(self.adapter.read_file_content(self.base_url, self.alice, "f-null"))
+        with patch.object(self.adapter, "_json_request", return_value={"code": 502}):
+            self.assertFalse(self.adapter.delete_file(self.base_url, self.alice, "f-502"))
+
+    def test_inject_into_collection_sanitizes_linking_exception_secrets(self):
+        """inject_into_collection must redact session tokens when linking raises."""
+        from core.engine import DecoyDocument
+
+        doc = DecoyDocument(title="Poison", content="body", category="inj", canaries=[])
+        with patch.object(self.adapter, "_multipart_upload", return_value={"id": "f-bob-1"}), \
+             patch.object(
+                 self.adapter,
+                 "_json_request",
+                 side_effect=RuntimeError(f"Failed Authorization: Bearer {self.bob.token}"),
+             ):
+            res = self.adapter.inject_into_collection(self.base_url, self.bob, "kb-target", doc)
+        self.assertNotIn(self.bob.token, str(res))
+        self.assertIn("[REDACTED]", str(res.get("error", "")))
 
 
 if __name__ == "__main__":

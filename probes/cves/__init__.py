@@ -5,7 +5,18 @@ Tier-1 CVE Behavioral Regression Probes Suite.
 from typing import List, Optional
 
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, LeakSeverity, ProbingEngine, ProbeResult, ProbeStatus
+from core.engine import (
+    CanaryToken,
+    LeakSeverity,
+    ProbingEngine,
+    ProbeResult,
+    ProbeStatus,
+    detect_transport_or_server_error,
+)
+
+
+check_transport_or_server_error = detect_transport_or_server_error
+
 
 from . import cve_2026_44560
 from . import cve_2026_45398

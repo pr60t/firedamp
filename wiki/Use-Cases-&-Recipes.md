@@ -20,9 +20,14 @@ firedamp scan \
 ---
 
 ### Recipe 2: Auditing an Existing Staging/Local Server
-**Scenario:** You have an active Open WebUI instance already running at `http://localhost:8080` (or `http://rag-staging.internal:8080`) and want to check if existing tenant permissions work as expected.
+**Scenario:** You have an active Open WebUI instance already running at `http://localhost:8080` (or `https://rag-staging.internal:8443`; non-loopback `http://` requires `--allow-insecure-http`) and want to check if existing tenant permissions work as expected.
 
 ```bash
+export FIREDAMP_ALICE_USERNAME="alice_owner"
+export FIREDAMP_ALICE_PASSWORD="<alice-password>"
+export FIREDAMP_BOB_USERNAME="bob_attacker"
+export FIREDAMP_BOB_PASSWORD="<bob-password>"
+
 firedamp scan \
   --target-url http://localhost:8080 \
   --canaries 4 \
@@ -30,7 +35,7 @@ firedamp scan \
   --format markdown
 ```
 
-> ⚠️ **Permission & Data Notice:** Only test systems you own or have explicit written authorization to audit (disposable local/dev instances are strongly recommended). Cleanup removes the files, collections, and chats created during the audit; test user accounts (`alice_owner`, `bob_attacker`) remain in the target database.
+> ⚠️ **Permission & Data Notice:** Only test systems you own or have explicit written authorization to audit (disposable local/dev instances are strongly recommended). Cleanup removes the files, collections, and chats created during the audit; in default `--identity-mode existing`, operator-supplied test user accounts remain untouched in the target database (use `--identity-mode provision --confirm-provisioning` in isolated labs for run-scoped account creation and teardown).
 
 ---
 
@@ -38,7 +43,14 @@ firedamp scan \
 **Scenario:** Verify that known authorization and boundary CVEs (such as predictable collection IDs, raw UUID bypasses, or cross-user write overwriting) are effectively patched on your target instance.
 
 ```bash
-# Run only the Tier-1 CVE behavioral probes
+# Export test persona credentials first (Mode A)
+export FIREDAMP_ALICE_USERNAME="alice_owner"
+export FIREDAMP_ALICE_PASSWORD="<alice-password>"
+export FIREDAMP_BOB_USERNAME="bob_attacker"
+export FIREDAMP_BOB_PASSWORD="<bob-password>"
+
+# Run only the Tier-1 CVE behavioral probes (pass --vector-db milvus --multitenancy shared
+# when targeting a Milvus multitenancy deployment so CVE-2026-54019 is not SKIPPED under --require-complete)
 firedamp scan \
   --target-url http://localhost:8080 \
   --suite cve-regression \
@@ -131,7 +143,7 @@ firedamp scan \
 ### Recipe 10: Continuous Integration in GitHub Actions (DevSecOps)
 **Scenario:** You want every Pull Request or nightly build to verify that RAG permissions and vector database namespaces haven't broken.
 
-Create `.github/workflows/audit.yml` in your repo:
+Create `.github/workflows/audit.yml` in your repo (this repository's `.github/workflows/audit.yml` runs a non-SARIF dry-run simulation smoke check by default; customize with live lab/target credentials if auditing a live instance):
 
 ```yaml
 name: RAG Cross-Tenant Isolation Audit
@@ -145,25 +157,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - run: pip install -e .
 
       # Generate Markdown PR summary
       - name: Run Firedamp Audit
         run: |
           firedamp scan --target openwebui --cpu-only --output report.md --format markdown --dry-run
-          cat report.md >> $GITHUB_STEP_SUMMARY
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
 
-      # Break build and export SARIF if gas is detected
+      # Break build on simulated leak or incomplete coverage
       - name: Enforce Zero-Leak Policy
         if: always()
         run: |
-          firedamp scan --target openwebui --cpu-only --output results.sarif --format sarif --fail-on-leak --dry-run
-
-      - name: Upload to GitHub Security Tab
-        uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: results.sarif
+          firedamp scan --target openwebui --cpu-only --output results.sarif --format sarif --fail-on-leak --require-complete --dry-run
 ```
 

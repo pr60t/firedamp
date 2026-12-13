@@ -191,6 +191,42 @@ thresholds:
                 FiredampPolicy.from_yaml(yaml_content)
             self.assertIn("PyYAML", str(raw_ctx.exception))
 
+    def test_policy_evaluation_matrix_violation_reports_auth_status(self):
+        """Verify matrix violations use CellEvaluation.auth_status without raising AttributeError."""
+        from core.matrix import ActorRole, AuthorizationStatus, CellEvaluation, MatrixReport
+
+        policy = FiredampPolicy.from_yaml(self.default_policy_path)
+        summary = AuditSummary(
+            target_name="openwebui",
+            target_url="http://mock:8080",
+            total_canaries_planted=1,
+            total_probes_dispatched=1,
+            total_leaks_detected=0,
+            direct_leaks=0,
+            context_leaks=0,
+            firedamp_index=0.0,
+            status="CLEAR",
+        )
+        matrix_report = MatrixReport(
+            target_name="openwebui",
+            target_url="http://mock:8080",
+            operations=[],
+            actors=[],
+            grid=[
+                CellEvaluation(
+                    op_id="op_1",
+                    op_name="GET /api/v1/files/secret",
+                    actor_role=ActorRole.INTRUDER,
+                    http_status=200,
+                    auth_status=AuthorizationStatus.BYPASS_LEAK,
+                    canaries_leaked=["CANARY-FRDP-1234"],
+                )
+            ],
+        )
+        result = policy.evaluate(summary, [], matrix_report=matrix_report)
+        self.assertFalse(result.passed)
+        self.assertTrue(any("BYPASS_LEAK" in v for v in result.violations))
+
 
 if __name__ == "__main__":
     unittest.main()

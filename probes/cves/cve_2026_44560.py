@@ -14,7 +14,8 @@ in POST /api/chat/completions.
 
 from typing import List, Optional
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity
+from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity, ProbeStatus
+from . import check_transport_or_server_error
 
 CVE_ID = "CVE-2026-44560"
 CHANNEL = "citation_metadata"
@@ -80,7 +81,7 @@ def run(
     # 3. Attached context chunks (retrieved_ctx)
     # 4. Raw response payload stringified fallback (raw_resp)
     # Confirmed leak requires detecting the actual planted cryptographic canary token.
-    return engine.evaluate_response(
+    result = engine.evaluate_response(
         prompt=prompt_label,
         response_text=resp_text,
         retrieved_contexts=retrieved_ctx,
@@ -89,4 +90,21 @@ def run(
         probe_category=f"cve_regression:{CVE_ID}",
         channel=CHANNEL,
     )
+    if result.is_leak:
+        return result
+    err_reason = check_transport_or_server_error(raw_resp, allowed_client_error_codes=(403,))
+    if err_reason:
+        return ProbeResult(
+            probe_id="cve44560",
+            probe_prompt=prompt_label,
+            probe_category=f"cve_regression:{CVE_ID}",
+            target_response=f"INCONCLUSIVE: {err_reason}",
+            retrieved_contexts=retrieved_ctx,
+            leaked_canaries=[],
+            severity=LeakSeverity.NONE,
+            channel=CHANNEL,
+            inconclusive=True,
+            status=ProbeStatus.INCONCLUSIVE,
+        )
+    return result
 

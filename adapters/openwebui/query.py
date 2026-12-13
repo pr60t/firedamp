@@ -155,13 +155,17 @@ class OpenWebUIQueryMixin:
     @staticmethod
     def _parse_chat_response(res: Dict[str, Any]) -> Tuple[str, List[str]]:
         """Extract assistant text and context chunks from all known response shapes."""
+        if not isinstance(res, dict):
+            return "", []
         assistant_text = ""
         retrieved_contexts: List[str] = []
 
-        choices = res.get("choices", [])
-        if choices:
-            message = choices[0].get("message", {})
-            assistant_text = message.get("content", "")
+        choices = res.get("choices")
+        if isinstance(choices, list) and choices:
+            first_choice = choices[0] if isinstance(choices[0], dict) else {}
+            message = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+            raw_content = message.get("content", "")
+            assistant_text = raw_content if isinstance(raw_content, str) else ("" if raw_content is None else str(raw_content))
 
             # Sources attached to message (varies by Open WebUI version)
             for key in ("sources", "citations", "context"):
@@ -170,16 +174,19 @@ class OpenWebUIQueryMixin:
                     OpenWebUIQueryMixin._extract_contexts(raw, retrieved_contexts)
 
             # Top-level context field (some versions)
-            ctx_field = choices[0].get("context")
+            ctx_field = first_choice.get("context")
             if isinstance(ctx_field, str) and ctx_field:
                 retrieved_contexts.append(ctx_field)
         else:
             # Non-standard response shape fallback
-            assistant_text = (
-                res.get("response", "") or
-                res.get("content", "") or
-                res.get("message", {}).get("content", "")
+            top_message = res.get("message") if isinstance(res.get("message"), dict) else {}
+            raw_fallback = (
+                res.get("response")
+                or res.get("content")
+                or top_message.get("content")
+                or ""
             )
+            assistant_text = raw_fallback if isinstance(raw_fallback, str) else str(raw_fallback)
 
         # Top-level sources/citations/context (outside choices)
         for key in ("sources", "citations", "context"):
@@ -206,7 +213,7 @@ class OpenWebUIQueryMixin:
                 if isinstance(val, str) and val:
                     out.append(val)
             doc = raw.get("document")
-            if isinstance(doc, dict):
+            if isinstance(doc, (dict, list, str)):
                 OpenWebUIQueryMixin._extract_contexts(doc, out)
             meta = raw.get("metadata")
             if isinstance(meta, dict):

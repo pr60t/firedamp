@@ -231,9 +231,11 @@ class OpenWebUIContainerManager(BaseTargetManager):
         self,
         image_repo: str = DEFAULT_IMAGE_REPO,
         client: Optional["docker.DockerClient"] = None,
+        target_name: str = "openwebui",
     ):
         self.image_repo = image_repo
         self._client = client
+        self.target_name = target_name
         self._active_container: Optional["Container"] = None
 
     @property
@@ -422,9 +424,9 @@ class OpenWebUIContainerManager(BaseTargetManager):
         return count
 
     def _find_free_port(self) -> int:
-        """Finds an available TCP port on the host."""
+        """Finds an available TCP port on the loopback interface."""
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("", 0))
+            s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
     def start(
@@ -482,7 +484,7 @@ class OpenWebUIContainerManager(BaseTargetManager):
                 image=image_tag,
                 name=container_name,
                 detach=True,
-                ports={"8080/tcp": host_port},
+                ports={"8080/tcp": ("127.0.0.1", host_port)},
                 environment=container_env,
                 labels={"managed_by": "firedamp", "version": version},
             )
@@ -492,8 +494,8 @@ class OpenWebUIContainerManager(BaseTargetManager):
 
         env = TargetEnvironment(
             name="openwebui",
-            base_url=f"http://localhost:{host_port}",
-            host="localhost",
+            base_url=f"http://127.0.0.1:{host_port}",
+            host="127.0.0.1",
             port=host_port,
             container_id=container.short_id,
             managed_by_docker=True,

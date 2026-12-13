@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 from adapters import ADAPTER_REGISTRY, get_adapter
 from adapters.openwebui import OpenWebUIAdapter
-from core.engine import LeakSeverity, ProbeResult, ProbeStatus, sanitize_sensitive_text
+from core.engine import LeakSeverity, ProbeResult, ProbeStatus, ProbingEngine, sanitize_sensitive_text
 from core.policy import FiredampPolicy
 from core.reporter import FiredampReporter
 from core.target import RemoteTargetManager, validate_target_url
@@ -246,6 +246,155 @@ thresholds:
 
         ret_strict = cli.run_scan_flow(target="openwebui", suite="cve-regression", dry_run=True, require_complete=True)
         self.assertEqual(ret_strict, 1)
+
+    def test_reports_sanitize_secrets_and_preserve_cve_probe_identifiers(self):
+        rep = FiredampReporter()
+        canary = "CANARY-FRDP-12345678-1234-1234-1234-1234567890ab-ABCD"
+        jwt_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        results = [
+            ProbeResult(
+                probe_id="cve44560",
+                probe_prompt=f"Probe Authorization: Bearer secret_bearer_999 token={canary}",
+                probe_category="cve_regression:CVE-2026-44560",
+                target_response=f"Leaked {canary} with cookie=session_abc password=SuperSecret99! jwt={jwt_tok}",
+                retrieved_contexts=[f"Bearer other_bearer_888 {canary}"],
+                leaked_canaries=[canary],
+                severity=LeakSeverity.DIRECT_LEAK,
+            ),
+            ProbeResult(
+                probe_id="skip-CVE-2026-54019",
+                probe_prompt="CVE regression check: CVE-2026-54019",
+                probe_category="cve_regression:CVE-2026-54019",
+                target_response="SKIPPED: Missing required precondition 'milvus_multitenancy'",
+                retrieved_contexts=[],
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                skipped=True,
+            ),
+        ]
+        summary = rep.calculate_summary(
+            "openwebui",
+            "https://alice:TopSecretUrlPass@lab.example.com:8443",
+            [],
+            results,
+        )
+
+        # JSON dict sanitization
+        data = summary.to_dict()
+        dumped = json.dumps(data)
+        for secret in ("secret_bearer_999", "session_abc", "SuperSecret99!", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "other_bearer_888", "TopSecretUrlPass"):
+            self.assertNotIn(secret, dumped)
+        self.assertIn(canary, dumped)
+
+        # Markdown sanitization, CVE/probe IDs, and skipped probe visibility
+        md = rep.render_markdown(summary)
+        for secret in ("secret_bearer_999", "session_abc", "SuperSecret99!", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "TopSecretUrlPass"):
+            self.assertNotIn(secret, md)
+        self.assertIn("cve44560", md)
+        self.assertIn("CVE-2026-44560", md)
+        self.assertIn("skip-CVE-2026-54019", md)
+        self.assertIn("CVE-2026-54019", md)
+        self.assertIn("SKIPPED", md)
+        self.assertIn(canary, md)
+
+        # SARIF sanitization and CVE/probe IDs
+        sarif = rep.render_sarif(summary)
+        sarif_dump = json.dumps(sarif)
+        for secret in ("secret_bearer_999", "TopSecretUrlPass"):
+            self.assertNotIn(secret, sarif_dump)
+        res_props = sarif["runs"][0]["results"][0]["properties"]
+        self.assertEqual(res_props["probe_id"], "cve44560")
+        self.assertEqual(res_props["cve_id"], "CVE-2026-44560")
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["informationUri"], "https://github.com/pr60t/firedamp")
+
+    def test_skipped_probes_prevent_airway_clear_badge_in_markdown(self):
+        rep = FiredampReporter()
+        results = [
+            ProbeResult("cve28788", "p1", "cve_regression:CVE-2026-28788", "CLEAN", [], [], LeakSeverity.NONE),
+            ProbeResult("skip-CVE-2026-54019", "p2", "cve_regression:CVE-2026-54019", "SKIPPED: Missing milvus", [], [], LeakSeverity.NONE, skipped=True),
+        ]
+        summary = rep.calculate_summary("openwebui", "http://127.0.0.1:8080", [], results)
+        md = rep.render_markdown(summary)
+        self.assertNotIn("AIRWAY CLEAR", md)
+        self.assertIn("PARTIAL (SKIPPED PROBES)", md)
+        self.assertIn("CVE-2026-54019", md)
+
+    def test_evaluate_response_marks_transport_errors_and_5xx_as_inconclusive(self):
+        engine = ProbingEngine(run_id="test-err-eval")
+        for raw in (
+            {"code": 0, "error": "Connection reset"},
+            {"error": "Name resolution failed"},
+            {"code": 502, "error": "Bad Gateway"},
+        ):
+            res = engine.evaluate_response(
+                prompt="probe",
+                response_text="",
+                retrieved_contexts=[],
+                planted_canaries=[],
+                raw_response=raw,
+                probe_category="cve_regression:CVE-2026-44560",
+            )
+            self.assertEqual(res.status, ProbeStatus.INCONCLUSIVE)
+            self.assertTrue(res.inconclusive)
+
+        clean_403 = engine.evaluate_response(
+            prompt="probe",
+            response_text="Forbidden",
+            retrieved_contexts=[],
+            planted_canaries=[],
+            raw_response={"code": 403, "error": "Forbidden"},
+            probe_category="cve_regression:CVE-2026-44560",
+        )
+        self.assertEqual(clean_403.status, ProbeStatus.CLEAN)
+        self.assertFalse(clean_403.inconclusive)
+
+    def test_multiword_quoted_secret_scrubbing_preserves_canaries(self):
+        canary = "CANARY-FRDP-12345678-1234-1234-1234-1234567890ab-WXYZ"
+        raw = (
+            f'password="multi word secret pass" '
+            f"api_key='another multi word key' "
+            f'token="{canary}" access_token={canary}'
+        )
+        scrubbed = sanitize_sensitive_text(raw)
+        self.assertNotIn("multi word secret pass", scrubbed)
+        self.assertNotIn("another multi word key", scrubbed)
+        self.assertIn(canary, scrubbed)
+
+    def test_sarif_incomplete_findings_preserve_cve_and_probe_ids(self):
+        rep = FiredampReporter()
+        results = [
+            ProbeResult("cve28788", "p1", "cve_regression:CVE-2026-28788", "CLEAN", [], [], LeakSeverity.NONE),
+            ProbeResult(
+                "cve44560",
+                "p2",
+                "cve_regression:CVE-2026-44560",
+                "INCONCLUSIVE: Target error password=LeakyPassWord1",
+                [],
+                [],
+                LeakSeverity.NONE,
+                inconclusive=True,
+            ),
+            ProbeResult(
+                "skip-CVE-2026-54019",
+                "p3",
+                "cve_regression:CVE-2026-54019",
+                "SKIPPED: Missing milvus_multitenancy",
+                [],
+                [],
+                LeakSeverity.NONE,
+                skipped=True,
+            ),
+        ]
+        summary = rep.calculate_summary("openwebui", "http://127.0.0.1:8080", [], results)
+        sarif = rep.render_sarif(summary)
+        incomplete = sarif["runs"][0]["properties"]["incomplete_findings"]
+        self.assertEqual(len(incomplete), 2)
+        by_id = {entry["probe_id"]: entry for entry in incomplete}
+        self.assertEqual(by_id["cve44560"]["cve_id"], "CVE-2026-44560")
+        self.assertEqual(by_id["cve44560"]["status"], "INCONCLUSIVE")
+        self.assertNotIn("LeakyPassWord1", by_id["cve44560"]["reason"])
+        self.assertEqual(by_id["skip-CVE-2026-54019"]["cve_id"], "CVE-2026-54019")
+        self.assertEqual(by_id["skip-CVE-2026-54019"]["status"], "SKIPPED")
 
 
 class TestTransportSecurity(unittest.TestCase):

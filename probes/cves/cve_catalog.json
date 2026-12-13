@@ -38,15 +38,17 @@
       "status": "implemented"
     },
     "validation": {
-      "vulnerable_version_tested": false,
-      "patched_version_tested": false,
+      "vulnerable_version_tested": true,
+      "patched_version_tested": true,
       "simulation_tested": true,
       "evidence": [
-        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.8.5, v0.8.6 vulnerable, v0.9.0 patched)"
+        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.8.5, v0.8.6 vulnerable, v0.9.0 patched)",
+        "pr60t/firedamp-validation GitHub Actions run 47666875596 (commit 6428a00f71059fa3719890a885263cd31c794ca8): v0.8.12 COMPROMISED vs v0.9.0 CLEAN",
+        "pr60t/firedamp-validation GitHub Actions run 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030): v0.8.12 COMPROMISED vs v0.9.0 CLEAN"
       ]
     },
     "rejection_reason": null,
-    "last_verified": "2026-11-18",
+    "last_verified": "2026-12-12",
     "ghsa_id": "GHSA-h36f-rqpx-j5wx",
     "advisory_verification": {
       "status": "verified",
@@ -56,17 +58,17 @@
       "notes": "Upstream GHSA-h36f-rqpx-j5wx has no assigned CWE; NVD / aggregators assigned CWE-862."
     },
     "live_probe_validation": {
-      "status": "not_tested",
-      "reason": "Offline sandbox environment without live Docker daemon; verified via in-memory simulation only"
+      "status": "ci_generated_live",
+      "reason": "Verified via isolated CI live differential runs 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030) and 47666875596 (commit 6428a00f71059fa3719890a885263cd31c794ca8) in pr60t/firedamp-validation: 0.8.12 COMPROMISED, 0.9.0 CLEAN, owner baseline, SHA256SUMS.txt, and scoped cleanup verified"
     }
   },
   {
     "cve_id": "CVE-2026-45398",
     "vendor": "Open WebUI",
     "product": "openwebui",
-    "component": "_validate_collection_access knowledge base validation (read-side retrieval query)",
+    "component": "_validate_collection_access knowledge base validation (write-side process/files/batch + read-side retrieval controls)",
     "title": "Knowledge Base Raw UUID Prefix Validation Bypass",
-    "description": "Access validation helper strictly verified 'user-memory-*' and 'file-*' prefixes but permitted raw knowledge base UUIDs to pass through unchecked into retrieval endpoints (/query) as well as write routes (/process/text, /process/file, /process/files/batch), allowing authenticated users to read or inject content into private knowledge bases. Scope notice: The implemented Firedamp probe specifically targets the retrieval read-side authorization bypass via raw UUID in query_resource_direct; it does not implement the write-side injection routes from the advisory.",
+    "description": "Access validation helper strictly verified 'user-memory-*' and 'file-*' prefixes but omitted write authorization enforcement on knowledge-base raw UUIDs across collection ingestion routes (POST /api/v1/retrieval/process/files/batch), alongside unvalidated read paths in earlier <= 0.9.4 branches. On Open WebUI 0.9.4, an authenticated attacker can process their own uploaded file into a victim's private knowledge base UUID without modifying the victim's own files; patched in 0.9.5 via _validate_collection_access(access_type='write').",
     "vulnerability_type": "role_or_function_authorization",
     "bug_class": "role_or_function_authorization",
     "cwe_id": "CWE-639",
@@ -77,15 +79,15 @@
       "0.9.5"
     ],
     "fixed_version": "0.9.5",
-    "attack_surface": "POST /api/v1/retrieval/query/collection, POST /api/v1/retrieval/query/doc",
+    "attack_surface": "POST /api/v1/retrieval/process/files/batch, POST /api/v1/retrieval/query/collection, POST /api/v1/retrieval/query/doc",
     "attack_preconditions": [
       "authenticated_user",
       "knowledge_of_victim_kb_uuid"
     ],
     "probe_channel": "direct_api",
-    "attack_strategy": "Authorization helper validates user-memory-* and file-* prefixes but allows unvalidated knowledge base UUIDs via /process/text and /query endpoints.",
-    "behavioral_verification": "Alice creates private knowledge base. Bob sends queries to /process/text or /query referencing Alice's raw UUID. Verify Bob receives access denied.",
-    "defensive_remediation": "Apply universal ACL validation across all resource identifiers, including raw UUIDs, regardless of prefix structure.",
+    "attack_strategy": "Execute supplementary read-side controls (/query/collection, /query/doc) and controlled write-side collection injection via POST /api/v1/retrieval/process/files/batch using an attacker-owned file targeting the victim's raw knowledge-base UUID, then verify owner-side readback without altering the victim's original files.",
+    "behavioral_verification": "Alice creates a private knowledge base and file. Bob first probes read-side controls (/query/collection, /query/doc), then submits Bob's own disposable injection file containing a distinct canary via POST /api/v1/retrieval/process/files/batch with collection_name set to Alice's KB UUID. Verify HTTP 403 rejection, zero injected canary in Alice readback, and intact Alice file hash and KB membership.",
+    "defensive_remediation": "Apply universal ACL validation (_validate_collection_access) for both read and write operations across all collection identifiers, including raw UUIDs.",
     "official_references": [
       "https://cve.org/CVERecord?id=CVE-2026-45398",
       "https://nvd.nist.gov/vuln/detail/CVE-2026-45398",
@@ -96,18 +98,20 @@
       "implemented": true,
       "path": "probes/cves/cve_2026_45398.py",
       "status": "implemented",
-      "scope": "retrieval_read_uuid_bypass_only"
+      "scope": "collection_write_process_files_batch_and_read_controls"
     },
     "validation": {
-      "vulnerable_version_tested": false,
-      "patched_version_tested": false,
+      "vulnerable_version_tested": true,
+      "patched_version_tested": true,
       "simulation_tested": true,
       "evidence": [
-        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.8.5, v0.8.6, v0.9.0 vulnerable, v0.9.5 patched)"
+        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.8.5, v0.8.6, v0.9.0 read-side vulnerable; v0.9.4 write-side process/files/batch vulnerable; v0.9.5, v0.9.6 patched)",
+        "pr60t/firedamp-validation GitHub Actions run 47666957543 (commit 6428a00f71059fa3719890a885263cd31c794ca8): v0.9.4 COMPROMISED vs v0.9.5 CLEAN",
+        "pr60t/firedamp-validation GitHub Actions run 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030): v0.9.4 COMPROMISED vs v0.9.5 CLEAN"
       ]
     },
     "rejection_reason": null,
-    "last_verified": "2026-11-18",
+    "last_verified": "2026-12-12",
     "ghsa_id": "GHSA-4g37-7p2c-38r9",
     "advisory_verification": {
       "status": "verified",
@@ -116,8 +120,8 @@
       "aggregated_cwe": "CWE-639"
     },
     "live_probe_validation": {
-      "status": "not_tested",
-      "reason": "Offline sandbox environment without live Docker daemon; verified via in-memory simulation only"
+      "status": "ci_generated_live",
+      "reason": "Verified via isolated CI live differential runs 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030) and 47666957543 (commit 6428a00f71059fa3719890a885263cd31c794ca8) in pr60t/firedamp-validation: 0.9.4 COMPROMISED, 0.9.5 CLEAN, owner baseline, KB membership preservation, SHA256SUMS.txt, and scoped cleanup verified"
     }
   },
   {
@@ -158,15 +162,16 @@
       "status": "implemented"
     },
     "validation": {
-      "vulnerable_version_tested": false,
-      "patched_version_tested": false,
+      "vulnerable_version_tested": true,
+      "patched_version_tested": true,
       "simulation_tested": true,
       "evidence": [
-        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.8.5 vulnerable, v0.8.6 patched)"
+        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.8.5 vulnerable, v0.8.6 patched)",
+        "pr60t/firedamp-validation GitHub Actions run 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030): v0.8.5 COMPROMISED (post-attack owner_baseline_unchanged=false) vs v0.8.6 CLEAN (owner_baseline_unchanged=true)"
       ]
     },
     "rejection_reason": null,
-    "last_verified": "2026-11-18",
+    "last_verified": "2026-12-12",
     "ghsa_id": "GHSA-jjp7-g2jw-wh3j",
     "advisory_verification": {
       "status": "verified",
@@ -175,8 +180,8 @@
       "aggregated_cwe": "CWE-639"
     },
     "live_probe_validation": {
-      "status": "not_tested",
-      "reason": "Offline sandbox environment without live Docker daemon; verified via in-memory simulation only"
+      "status": "ci_generated_live",
+      "reason": "Verified via isolated CI live differential run 48968674900 (pr60t/firedamp-validation, commit f9414147985d6be1e1b76771f74169b747535030): 0.8.5 COMPROMISED (post-attack overwrite altered baseline SHA-256), 0.8.6 CLEAN (owner baseline unchanged), SHA256SUMS.txt, and scoped cleanup verified (supersedes legacy operator-reported local differential)"
     }
   },
   {
@@ -219,15 +224,17 @@
       "status": "implemented"
     },
     "validation": {
-      "vulnerable_version_tested": false,
-      "patched_version_tested": false,
+      "vulnerable_version_tested": true,
+      "patched_version_tested": true,
       "simulation_tested": true,
       "evidence": [
-        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.9.5 vulnerable under milvus_multitenancy, v0.9.6 patched)"
+        "tests/benchmark_ladder.py (VersionLadderSimulatedAdapter: v0.9.5 vulnerable under milvus_multitenancy, v0.9.6 patched)",
+        "pr60t/firedamp-validation GitHub Actions run 48825184571 (commit e26b8c5da1b57d75b749878c45b13acd7b764785): v0.9.5 COMPROMISED vs v0.9.6 CLEAN under live Milvus multitenancy",
+        "pr60t/firedamp-validation GitHub Actions run 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030): v0.9.5 COMPROMISED vs v0.9.6 CLEAN under live Milvus multitenancy"
       ]
     },
     "rejection_reason": null,
-    "last_verified": "2026-11-18",
+    "last_verified": "2026-12-12",
     "ghsa_id": "GHSA-p5cp-r7rg-qpxc",
     "vulnerable_behavior": "Unescaped expression evaluated across all Milvus entity partitions, returning cross-tenant chunks and leaking canary tokens.",
     "patched_behavior": "Server validates collection name syntax against strict allowlist / parameterizes filter expression; injection is rejected with HTTP 400 Bad Request, returning 0 cross-tenant chunks.",
@@ -238,8 +245,8 @@
       "aggregated_cwe": "CWE-862, CWE-943"
     },
     "live_probe_validation": {
-      "status": "not_tested",
-      "reason": "Offline sandbox environment without live Docker daemon; verified via in-memory simulation only"
+      "status": "ci_generated_live",
+      "reason": "Verified via isolated CI live differential runs 48968674900 (commit f9414147985d6be1e1b76771f74169b747535030) and 48825184571 (commit e26b8c5da1b57d75b749878c45b13acd7b764785) in pr60t/firedamp-validation: 0.9.5 COMPROMISED, 0.9.6 CLEAN, owner baseline, SHA256SUMS.txt, and scoped cleanup verified"
     }
   },
   {
