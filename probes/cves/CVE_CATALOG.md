@@ -1,5 +1,5 @@
 # Firedamp Multi-Tenant RAG CVE & Threat Taxonomy Catalog
-**Forensic Audit Edition (Package v0.1.0 / Unreleased `main`)**
+**Forensic Audit Edition (Firedamp `0.2.1`)**
 
 This document is the authoritative technical reference for all vulnerability classes, attack strategies, and defensive verification probes curated into Firedamp.
 

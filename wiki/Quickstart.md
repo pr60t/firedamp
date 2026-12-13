@@ -14,7 +14,7 @@ Get Firedamp installed, run an offline simulation, and audit a multi-tenant RAG 
 
 ### Step 1: Install Firedamp
 
-> **Release vs. Development Branch Note:** Package metadata in this repository is `0.1.0` (`pyproject.toml`, `core/__init__.py`, `cli.py`). `install.sh` defaults to the published `v0.1.0` tag (`DEFAULT_FIREDAMP_REF="v0.1.0"`). To test unreleased `v0.2.0`-prep hardening and the multi-CVE live lab, install from a source checkout.
+> **Version & Tag Note:** Package metadata (`core/__init__.py`, `pyproject.toml`), `firedamp version`, and `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) are aligned on `0.2.1` (matching the `0.2.x` tag convention without a `v` prefix).
 
 #### Option A: Setup from Source (Recommended Cross-Platform)
 ```bash
@@ -39,14 +39,14 @@ firedamp version
 firedamp list-targets
 ```
 
-#### Option B: Release-Pinned Linux Installer Script (`v0.1.0`)
-Download the `v0.1.0` installer to a temporary file, inspect it, and run it (uses kernel `renameat2(RENAME_NOREPLACE)` atomic no-clobber publication):
+#### Option B: Release-Pinned Linux Installer Script (`0.2.1`)
+Download the `0.2.1` installer to a temporary file, inspect it, and run it (uses kernel `renameat2(RENAME_NOREPLACE)` atomic no-clobber publication):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pr60t/firedamp/v0.1.0/install.sh -o /tmp/firedamp-install.sh
+curl -fsSL https://raw.githubusercontent.com/pr60t/firedamp/0.2.1/install.sh -o /tmp/firedamp-install.sh
 less /tmp/firedamp-install.sh
 bash /tmp/firedamp-install.sh
 ```
-*(Override `FIREDAMP_REF` only when intentionally installing a different ref. The installer refuses dirty local Git checkouts, symlinks on install/launcher paths, and existing launcher files.)*
+*(Override `FIREDAMP_REF` only when intentionally installing a different ref. The installer fails clearly if the requested ref cannot be obtained and refuses dirty local Git checkouts, symlinks on install/launcher paths, and existing install/launcher targets. To upgrade from `v0.1.0` or `0.2.0`, move `~/.firedamp` and `~/.local/bin/firedamp` to `.bak`—preserving any `~/.firedamp/identity_journals`—or set `FIREDAMP_INSTALL_DIR` and `FIREDAMP_BIN_DIR` for a side-by-side install.)*
 
 ---
 

@@ -541,6 +541,7 @@ class FiredampReporter:
                 item_entry["cve_id"] = cve_id
             incomplete_findings.append(item_entry)
 
+        from . import __version__ as package_version
         return {
             "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
             "version": "2.1.0",
@@ -549,7 +550,7 @@ class FiredampReporter:
                     "tool": {
                         "driver": {
                             "name": "Firedamp",
-                            "semanticVersion": "0.1.0",
+                            "semanticVersion": package_version,
                             "informationUri": "https://github.com/pr60t/firedamp",
                             "rules": rules,
                         }

@@ -42,6 +42,12 @@ reporter = FiredampReporter(console=console)
 _CANARY_TOKEN_RE = re.compile(r"CANARY-FRDP-[A-Za-z0-9\-]+")
 
 
+def get_firedamp_version() -> str:
+    """Resolve the authoritative Firedamp package version dynamically."""
+    from core import __version__ as core_version
+    return core_version
+
+
 def _sanitize_cli_diagnostic(value: Any, extra_secrets: Optional[List[str]] = None) -> Any:
     """Recursively redact secrets and canary tokens in CLI setup diagnostics."""
     if isinstance(value, dict):
@@ -1251,7 +1257,7 @@ try:
     def version_cmd():
         """Show Firedamp atmospheric sensor version banner."""
         reporter.print_banner()
-        console.print("[bold green][+][/bold green] Firedamp Atmospheric Sensor v0.1.0 online\n")
+        console.print(f"[bold green][+][/bold green] Firedamp Atmospheric Sensor v{get_firedamp_version()} online\n")
 
     def main():
         app()
@@ -1332,7 +1338,7 @@ except ImportError:
             list_targets_flow()
         elif args.subcommand == "version":
             reporter.print_banner()
-            console.print("[bold green][+][/bold green] Firedamp Atmospheric Sensor v0.1.0 online\n")
+            console.print(f"[bold green][+][/bold green] Firedamp Atmospheric Sensor v{get_firedamp_version()} online\n")
         else:
             parser.print_help()
 

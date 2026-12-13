@@ -42,10 +42,10 @@ In modern multi-tenant AI platforms (like Open WebUI), proprietary documents oft
 ---
 
 ### ⚡ Quick Install (Release-Pinned)
-Download, inspect, and execute the release-pinned Linux installer (`v0.1.0`), or use the manual virtual environment setup in [[Quickstart]]:
+Download, inspect, and execute the release-pinned Linux installer (`0.2.1`), or use the manual virtual environment setup in [[Quickstart]]:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pr60t/firedamp/v0.1.0/install.sh -o /tmp/firedamp-install.sh
+curl -fsSL https://raw.githubusercontent.com/pr60t/firedamp/0.2.1/install.sh -o /tmp/firedamp-install.sh
 less /tmp/firedamp-install.sh
 bash /tmp/firedamp-install.sh
 ```

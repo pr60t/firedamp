@@ -194,9 +194,10 @@ class RemoteTargetManager(BaseTargetManager):
 
     def is_healthy(self, env: TargetEnvironment) -> bool:
         try:
+            from core import __version__
             req = urllib.request.Request(
                 f"{env.base_url}/health",
-                headers={"User-Agent": "Firedamp-HealthCheck/0.1.0"}
+                headers={"User-Agent": f"Firedamp-HealthCheck/{__version__}"}
             )
             with urllib.request.urlopen(req, timeout=3) as resp:
                 return resp.status in (200, 204, 301, 302)

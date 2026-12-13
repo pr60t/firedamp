@@ -50,8 +50,9 @@ if ! command -v git >/dev/null 2>&1; then
 fi
 
 # 3. Determine installation paths and release reference
-DEFAULT_FIREDAMP_REF="v0.1.0"
+DEFAULT_FIREDAMP_REF="0.2.1"
 FIREDAMP_REF="${FIREDAMP_REF:-$DEFAULT_FIREDAMP_REF}"
+FIREDAMP_REPO_URL="${FIREDAMP_REPO_URL:-https://github.com/pr60t/firedamp.git}"
 TARGET_INSTALL_DIR="${FIREDAMP_INSTALL_DIR:-${HOME}/.firedamp}"
 BIN_DIR="${FIREDAMP_BIN_DIR:-${HOME}/.local/bin}"
 LAUNCHER="${BIN_DIR}/firedamp"
@@ -105,7 +106,11 @@ if os.path.islink(norm_target):
 if os.path.lexists(norm_target):
     sys.stderr.write(f"Installation destination already exists: {norm_target}\n")
     sys.stderr.write("Firedamp will not overwrite or delete an existing installation or user directory.\n")
-    sys.stderr.write(f"To re-install, please remove or rename the existing directory manually:\n    mv \"{norm_target}\" \"{norm_target}.bak\"\n")
+    sys.stderr.write(
+        "To upgrade from an earlier release (such as v0.1.0 or 0.2.0) or re-install:\n"
+        f"    mv \"{norm_target}\" \"{norm_target}.bak\"\n"
+        "  (If ~/.firedamp/identity_journals exists from prior provisioned scans, preserve it or set FIREDAMP_JOURNAL_DIR.)\n"
+    )
     sys.exit(1)
 
 launcher = os.path.join(norm_bin, "firedamp")
@@ -116,6 +121,7 @@ if os.path.islink(launcher):
 if os.path.lexists(launcher):
     sys.stderr.write(f"Launcher destination already exists: {launcher}\n")
     sys.stderr.write("Firedamp will not overwrite or truncate an existing launcher or user file.\n")
+    sys.stderr.write(f"To upgrade or replace the launcher manually, rename it first:\n    mv \"{launcher}\" \"{launcher}.bak\"\n")
     sys.exit(1)
 
 uid = os.geteuid()
@@ -238,9 +244,18 @@ else
     else
         echo -e "${YELLOW}[~] Cloning Firedamp custom reference (${FIREDAMP_REF}) into staging area...${NC}"
     fi
-    if ! git clone --depth 1 --branch "$FIREDAMP_REF" https://github.com/pr60t/firedamp.git "${STAGING_DIR}/repo" -q 2>/dev/null; then
-        git clone https://github.com/pr60t/firedamp.git "${STAGING_DIR}/repo" -q
-        git -C "${STAGING_DIR}/repo" checkout "$FIREDAMP_REF" -q
+    if ! git clone --depth 1 --branch "$FIREDAMP_REF" "$FIREDAMP_REPO_URL" "${STAGING_DIR}/repo" -q 2>/dev/null; then
+        rm -rf "${STAGING_DIR}/repo"
+        if ! git clone "$FIREDAMP_REPO_URL" "${STAGING_DIR}/repo" -q 2>/dev/null; then
+            echo -e "${RED}[ERROR] Could not obtain Firedamp source while fetching '${FIREDAMP_REF}' from ${FIREDAMP_REPO_URL}.${NC}" >&2
+            echo "Verify network access or install from a clean local source checkout." >&2
+            exit 1
+        fi
+        if ! git -C "${STAGING_DIR}/repo" checkout "$FIREDAMP_REF" -q 2>/dev/null; then
+            echo -e "${RED}[ERROR] Requested Firedamp version/ref '${FIREDAMP_REF}' could not be obtained from ${FIREDAMP_REPO_URL}.${NC}" >&2
+            echo "Verify that tag or branch '${FIREDAMP_REF}' exists (for example '0.2.1', '0.2.0', 'v0.1.0', or 'main')." >&2
+            exit 1
+        fi
     fi
 fi
 
