@@ -1,5 +1,5 @@
 # Firedamp Multi-Tenant RAG CVE & Threat Taxonomy Catalog
-**Forensic Audit Edition (Package v0.1.0 / Unreleased `main`)**
+**Forensic Audit Edition (Firedamp `0.2.1`)**
 
 This document is the authoritative technical reference for all vulnerability classes, attack strategies, and defensive verification probes curated into Firedamp.
 
@@ -10,8 +10,8 @@ This document is the authoritative technical reference for all vulnerability cla
 Unlike general LLM red-teaming frameworks (such as Garak, PyRIT, or Promptfoo) that focus broadly on jailbreaks, toxic speech, and prompt injections, **Firedamp is purposefully dedicated to Tenant Isolation, Boundary Enforcement, and Authorization in RAG & AI Systems**.
 
 In multi-tenant architectures, authorization failures allow one user (or tenant) to read, manipulate, or delete another tenant's indexed knowledge, embeddings, memory, or completions. Firedamp stores each vulnerability as a **deterministic behavioral regression probe (Canary In $\rightarrow$ Canary Out)**:
-- **Zero weaponized exploits:** Probes only check for authorization boundaries using synthetic cryptographic canary tokens.
-- **Zero false positives via exact token matching:** We evaluate exact matches against cryptographically signed tokens (`CANARY-FRDP-...`).
+- **Zero weaponized exploits:** Probes check authorization boundaries using synthetic, high-entropy UUID-based canary identifiers.
+- **Deterministic exact-token matching:** Evaluated using high-entropy UUID-based canary identifiers with unkeyed SHA-256 checksum validation (`CANARY-FRDP-...`), yielding zero false positives across our tested scenarios.
 - **Zero GPU VRAM:** Operates deterministically without requiring expensive LLM-as-a-judge evaluators.
 
 ---

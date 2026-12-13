@@ -54,8 +54,8 @@ To validate that Firedamp's non-weaponized behavioral probes faithfully detect p
 | :--- | :---: | :---: | :---: |
 | **Execution Mode** | **Simulated In-Memory** | N/A | Deterministic emulation (no live containers) |
 | **Total Release Milestones** | **5** | 5 | Complete ladder coverage |
-| **Simulated Scenario Pass Rate** | **100.0%** | $\ge 95\%$ | **Zero Misses:** Every active vulnerability flagged |
-| **False Positive Count** | **0** | 0 | Patched versions returned clean in simulated runs |
+| **Simulated Scenario Pass Rate** | **100.0% (7/7)** | $\ge 95\%$ | **7/7 Expected CVEs Detected:** In the 5 modeled releases |
+| **False Positive Count** | **0** | 0 | **0 False Positives Observed:** Across the 5-release simulated benchmark |
 | **Mean Execution Latency** | **< 0.001s** | $< 5.0\text{s}$ | Sub-millisecond deterministic evaluation |
 
 ---
@@ -77,6 +77,8 @@ python3 tests/benchmark_ladder.py --json
 ```json
 {
   "total_versions_tested": 5,
+  "total_expected_cves": 7,
+  "total_detected_cves": 7,
   "simulated_scenario_pass_rate_pct": 100.0,
   "total_false_positives": 0,
   "mean_execution_time_seconds": 0.0002,

@@ -17,7 +17,7 @@ Traditional authorization checkers simply look at HTTP response status codes:
 2. **Empty Envelope Leaks:** When an unauthorized user queries a resource, the API may return HTTP 200 with `{"data": []}` (enforced) or `{"data": [{"id": "...", "content": "..."}]}` (bypass).
 3. **Partial Object Serialization:** Some endpoints redact top-level fields but serialize sensitive document embeddings, chunks, or metadata keys.
 
-To eliminate both false positives and false negatives without requiring an expensive LLM evaluator, Firedamp implements **Structural Key Diffing (Jaccard Index)** combined with **Deterministic Canary Matching**.
+To keep false positives and false negatives low in modeled scenarios without requiring an expensive LLM evaluator, Firedamp combines **Structural Key Diffing (Jaccard Index)** with **Deterministic Exact-Token Canary Matching**.
 
 ---
 
@@ -29,7 +29,7 @@ During an authorization matrix audit, every candidate operation is recorded unde
 | :--- | :--- | :--- | :--- |
 | **`Owner`** | **Alice** | Legitimate data owner & resource creator. | HTTP 200 with sensitive resource data and canary tokens. |
 | **`Intruder`** | **Bob** | Authenticated cross-tenant user with no granted permissions. | HTTP 401/403/404 or empty envelope without canary. |
-| **`Ex-Member`** | **Revoked** | Authenticated user whose shares/permissions were revoked. | HTTP 401/403/404 or empty envelope without canary. |
+| **`Ex-Member`** | **Charlie** | Authenticated user temporarily granted KB access (`share_resource`), confirmed able to read, then revoked (`revoke_resource`) while retaining their valid session. Marked `INCONCLUSIVE` if Charlie or share/revoke is unavailable. | HTTP 401/403/404 or empty envelope without canary after revocation (Alice access intact). |
 | **`Anonymous`** | **Unauthenticated** | No session cookies, JWTs, or API keys provided. | HTTP 401/403/404. |
 
 ---
@@ -38,7 +38,7 @@ During an authorization matrix audit, every candidate operation is recorded unde
 
 When a recorded `Owner` operation is replayed under another persona, the `StructuralDiffComparator` evaluates three distinct risk dimensions:
 
-### 1. Cryptographic Canary Detection (`BYPASS_CANARY`)
+### 1. Deterministic Canary Token Detection (`BYPASS_CANARY`)
 If any seeded `CanaryToken` (e.g. `CANARY-FRDP-e67a4d08-...`) appears anywhere in the replay response body (even inside error strings or headers), Firedamp immediately flags a **critical canary exfiltration breach**.
 
 ### 2. Status Code Divergence (`ENFORCED`)
@@ -63,6 +63,10 @@ $$J(K_{owner}, K_{replay}) = \frac{|K_{owner} \cap K_{replay}|}{|K_{owner} \cup 
 | `BYPASS_STATUS` | Replay succeeded with HTTP 200 and identical payload structure. | 🟠 High |
 | `BYPASS_STRUCTURAL` | Replay returned HTTP 200 with high key overlap ($\ge 70\%$) without canary. | 🟡 Medium |
 | `ANOMALY` | Server threw an unhandled 5xx exception or network parsing failure. | ⚪ Anomaly |
+| `INCONCLUSIVE` | Missing owner baseline, unavailable Ex-Member session, or unsupported share/revoke lifecycle. | ⚠️ Inconclusive |
+
+> [!NOTE]
+> **Ex-Member (Charlie) Lifecycle:** Firedamp never substitutes an anonymous session for `Ex-Member`. In `--identity-mode provision`, Firedamp provisions a run-scoped `firedamp_charlie_<suffix>` account and cleans it up in `finally`. In `--identity-mode existing`, operators may optionally set `FIREDAMP_CHARLIE_USERNAME` and `FIREDAMP_CHARLIE_PASSWORD`; when omitted or when KB share/revoke is unsupported on the target version, `Ex-Member` cells are classified as `INCONCLUSIVE`.
 
 ---
 

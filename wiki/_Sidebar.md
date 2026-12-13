@@ -19,7 +19,8 @@
 
 ---
 
-**Firedamp v0.1.0**  
-*Canaries for your RAG stack.*  
+**Firedamp v0.2.1**
+
+*Canaries for your RAG stack.*
 [GitHub Repository](https://github.com/pr60t/firedamp)
 

@@ -606,6 +606,76 @@ class TestCLISmokeAndOptions(unittest.TestCase):
         with patch.object(adapter, "_json_request", return_value={"items": [], "total": 0}):
             self.assertTrue(adapter.check_admin_permissions("https://t", "adm-tok"))
 
+    def test_provision_identities_with_ex_member_and_cleanup(self):
+        """provision_identities_with_ex_member creates, validates, and cleanly deletes Alice, Bob, and Charlie."""
+        from core.identity import expected_exmember_username_for_run
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="firedamp-charlie-test-"))
+        try:
+            journal = IdentityJournal(base_dir=tmp_dir)
+            mgr = IdentityManager(journal=journal)
+            adapter = MockTargetAdapter()
+            run_id = "run-charlie-001"
+
+            alice, bob, charlie, records = mgr.provision_identities_with_ex_member(
+                adapter=adapter,
+                base_url="http://localhost:8080",
+                admin_token="admin-tok-123",
+                run_id=run_id,
+                dry_run=False,
+            )
+            self.assertEqual(len(records), 3)
+            self.assertEqual(charlie.username, expected_exmember_username_for_run(run_id))
+            self.assertEqual(len(adapter.users), 3)
+            self.assertEqual(len({alice.token, bob.token, charlie.token}), 3)
+
+            valid, err = mgr.validate_existing_identities(adapter, "http://localhost:8080", alice, bob, charlie=charlie)
+            self.assertTrue(valid, err)
+
+            ok, summary = mgr.cleanup_provisioned_identities(
+                adapter=adapter,
+                base_url="http://localhost:8080",
+                admin_token="admin-tok-123",
+                run_id=run_id,
+                records=records,
+            )
+            self.assertTrue(ok, summary)
+            self.assertEqual(len(adapter.users), 0)
+            self.assertEqual(len(adapter.deleted_users), 3)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_cli_ex_member_credential_resolution_and_dry_run_matrix(self):
+        """CLI resolve_ex_member_credentials enforces paired env vars and dry-run auth-matrix reports ENFORCED."""
+        from cli import resolve_ex_member_credentials
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(resolve_ex_member_credentials())
+
+        with patch.dict(os.environ, {"FIREDAMP_CHARLIE_USERNAME": "charlie_only"}, clear=True):
+            with self.assertRaises(ValueError):
+                resolve_ex_member_credentials()
+
+        with patch.dict(os.environ, {"FIREDAMP_CHARLIE_USERNAME": "charlie_u", "FIREDAMP_CHARLIE_PASSWORD": "pw"}, clear=True):
+            self.assertEqual(resolve_ex_member_credentials(), ("charlie_u", "pw"))
+
+        report_file = Path(tempfile.mkdtemp(prefix="firedamp-cli-m4-")) / "report.json"
+        try:
+            exit_code = run_scan_flow(
+                dry_run=True,
+                suite="auth-matrix",
+                identity_mode="provision",
+                confirm_provisioning=True,
+                output=str(report_file),
+                format="json",
+            )
+            self.assertEqual(exit_code, 0)
+            data = json.loads(report_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "CLEAR")
+            self.assertEqual(data["inconclusive_probes"], 0)
+        finally:
+            shutil.rmtree(report_file.parent, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,7 +122,7 @@ class TestInstallScriptSafety(unittest.TestCase):
         repo_dir = os.path.join(self.test_dir, name)
         os.makedirs(os.path.join(repo_dir, "core"), exist_ok=True)
         with open(os.path.join(repo_dir, "pyproject.toml"), "w") as f:
-            f.write('[project]\nname = "firedamp"\nversion = "0.1.0"\n')
+            f.write('[project]\nname = "firedamp"\nversion = "0.2.1"\n')
         with open(os.path.join(repo_dir, "cli.py"), "w") as f:
             f.write('print("firedamp")\n')
         with open(os.path.join(repo_dir, "core", "__init__.py"), "w") as f:
@@ -144,11 +144,11 @@ class TestInstallScriptSafety(unittest.TestCase):
         mock_pip = (
             'echo "mock pip success" && '
             'mkdir -p "${VENV_DIR}/bin" && '
-            'printf "#!/bin/sh\\necho firedamp 0.1.0\\n" > "${VENV_DIR}/bin/firedamp" && '
+            'printf "#!/bin/sh\\necho firedamp 0.2.1\\n" > "${VENV_DIR}/bin/firedamp" && '
             'chmod +x "${VENV_DIR}/bin/firedamp" && '
             'SITE_PKGS=$("${VENV_DIR}/bin/python" -c "import site; print(site.getsitepackages()[0])") && '
-            'mkdir -p "${SITE_PKGS}/firedamp-0.1.0.dist-info" && '
-            'printf "Metadata-Version: 2.1\\nName: firedamp\\nVersion: 0.1.0\\n" > "${SITE_PKGS}/firedamp-0.1.0.dist-info/METADATA"'
+            'mkdir -p "${SITE_PKGS}/firedamp-0.2.1.dist-info" && '
+            'printf "Metadata-Version: 2.1\\nName: firedamp\\nVersion: 0.2.1\\n" > "${SITE_PKGS}/firedamp-0.2.1.dist-info/METADATA"'
         )
         instrumented = instrumented.replace(
             '"${VENV_DIR}/bin/pip" install "${PIP_INSTALL_FLAGS[@]}"',
@@ -311,7 +311,7 @@ done
         self.assertTrue(os.path.isdir(self.install_dir))
         self.assertTrue(os.path.isdir(os.path.join(self.install_dir, "repo")))
         self.assertTrue(os.path.isdir(os.path.join(self.install_dir, "venv")))
-        self.assertIn("Firedamp 0.1.0 successfully installed", proc.stdout)
+        self.assertIn("Firedamp 0.2.1 successfully installed", proc.stdout)
 
         # Check launcher created as regular executable file (not symlink)
         launcher = os.path.join(self.bin_dir, "firedamp")
@@ -621,13 +621,52 @@ done
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("dirty", (res.stderr + res.stdout).lower())
 
-    def test_remote_installer_defaults_to_pinned_v0_1_0_ref(self):
-        """Remote clone defaults to v0.1.0 and honors FIREDAMP_REF override."""
+    def test_remote_installer_defaults_to_pinned_0_2_1_ref(self):
+        """Remote clone defaults to 0.2.1 and honors FIREDAMP_REF override."""
         with open(INSTALL_SH, "r") as f:
             content = f.read()
-        self.assertIn('DEFAULT_FIREDAMP_REF="v0.1.0"', content)
+        self.assertIn('DEFAULT_FIREDAMP_REF="0.2.1"', content)
         self.assertIn('FIREDAMP_REF="${FIREDAMP_REF:-$DEFAULT_FIREDAMP_REF}"', content)
         self.assertIn('--branch "$FIREDAMP_REF"', content)
+
+    def test_remote_installer_fails_clearly_on_missing_ref(self):
+        """Requesting an unknown FIREDAMP_REF fails with an explicit message and cleans staging."""
+        remote_repo = self._create_clean_local_repo("remote_origin")
+        empty_cwd = os.path.join(self.test_dir, "empty_cwd")
+        os.makedirs(empty_cwd, exist_ok=True)
+        res = self._run_installer(
+            env_overrides={
+                "FIREDAMP_REPO_URL": f"file://{remote_repo}",
+                "FIREDAMP_REF": "nonexistent-ref-9.9.9",
+            },
+            cwd=empty_cwd,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        combined = res.stderr + res.stdout
+        self.assertIn("nonexistent-ref-9.9.9", combined)
+        self.assertIn("could not be obtained", combined)
+        staging_parent = Path(self.install_dir).parent
+        staging_dirs = [d for d in os.listdir(staging_parent) if "firedamp-install-staging" in d]
+        self.assertEqual(staging_dirs, [])
+
+    def test_remote_installer_installs_custom_tag_ref_from_git_remote(self):
+        """Remote installer honors custom FIREDAMP_REF tag when cloning from a remote."""
+        remote_repo = self._create_clean_local_repo("remote_tagged")
+        subprocess.run(["git", "tag", "0.2.1"], cwd=remote_repo, check=True)
+        empty_cwd = os.path.join(self.test_dir, "empty_cwd_tag")
+        os.makedirs(empty_cwd, exist_ok=True)
+
+        script_path = self._create_mocked_installer("")
+        env = os.environ.copy()
+        env["HOME"] = self.home_dir
+        env["FIREDAMP_INSTALL_DIR"] = self.install_dir
+        env["FIREDAMP_BIN_DIR"] = self.bin_dir
+        env["FIREDAMP_REPO_URL"] = f"file://{remote_repo}"
+        env["FIREDAMP_REF"] = "0.2.1"
+
+        res = subprocess.run(["bash", script_path], cwd=empty_cwd, env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("Firedamp 0.2.1 successfully installed", res.stdout)
 
 
 if __name__ == "__main__":

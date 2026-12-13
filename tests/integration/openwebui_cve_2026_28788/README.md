@@ -122,7 +122,7 @@ bash tests/integration/openwebui_cve_2026_28788/scripts/cleanup_lab.sh
 ```
 
 ### D. Automated Evidence Collection
-Generate a timestamped, signed evidence bundle:
+Generate a timestamped, SHA-256 checksummed evidence bundle:
 ```bash
 python3 tests/integration/openwebui_cve_2026_28788/scripts/collect_evidence.py
 ```
@@ -137,11 +137,11 @@ Outputs:
 - `patched-v086.json`: Reproduction on v0.8.6 with explicit execution mode and expected verdict.
 - `firedamp-v085.json`: Firedamp probe execution on v0.8.5.
 - `firedamp-v086.json`: Firedamp probe execution on v0.8.6.
-- `content-verification.json`: Cryptographic verification of baseline vs post-attack content.
+- `content-verification.json`: SHA-256 hash comparison of baseline vs post-attack content.
 - `controls.json`: Offline simulation suite execution results.
 - `http-trace-redacted.jsonl`: Redacted HTTP requests and responses.
 - `cleanup.json`: Cleanup authorization and verification record.
-- `SHA256SUMS.txt`: Cryptographic SHA-256 checksums covering every file in the bundle.
+- `SHA256SUMS.txt`: SHA-256 integrity checksums covering every file in the bundle (integrity check only; not a cryptographic signature).
 
 ---
 

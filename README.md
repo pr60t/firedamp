@@ -40,7 +40,7 @@ In multi-tenant AI and RAG platforms (such as Open WebUI), documents and vector 
 Firedamp automates non-weaponized behavioral security testing across the retrieval and ingestion lifecycle:
 1. **Plants High-Entropy Canaries**: Seeds verifiable synthetic canary tokens (`CANARY-FRDP-...`) into a data owner's private scope (**Alice**).
 2. **Executes Adversarial Probes**: Fires unprivileged retrieval queries, direct API calls, and mutation requests as an unauthorized tenant (**Bob**).
-3. **Classifies Telemetry**: Detects token bleed in chat completions, citation metadata, or direct vector responses, producing an explicit per-probe verdict (`CLEAN`, `COMPROMISED`, `INCONCLUSIVE`, or `SKIPPED`) and a composite **Firedamp Index** (0.0 to 100.0). Note that `0.0` with `INCOMPLETE` status indicates unverified or skipped probes rather than full coverage.
+3. **Classifies Telemetry**: Detects token bleed in chat completions, citation metadata, or direct vector responses, producing an explicit per-probe verdict (`CLEAN`, `COMPROMISED`, `INCONCLUSIVE`, or `SKIPPED`), a scan-level status (`CLEAR`, `PARTIAL`, `INCOMPLETE`, or `GAS DETECTED`), and a composite **Firedamp Index** (0.0 to 100.0). `PARTIAL` indicates skipped probes with no leaks; `INCOMPLETE` indicates inconclusive prerequisites or zero executed probes; neither reports `CLEAR`.
 
 ---
 
@@ -142,9 +142,9 @@ Firedamp strictly separates five verification tiers to ensure reproducibility an
 
 ### Installation
 
-> **Release vs. Development Branch Distinction:**
-> - **Source-checkout installation** installs the current development state (including post-`v0.1.0` `v0.2.0`-prep hardening, reporting fixes, and the 4-CVE live lab; package metadata remains `0.1.0` until `v0.2.0` is tagged).
-> - **Release-pinned `install.sh`** defaults to the published `v0.1.0` release tag (`DEFAULT_FIREDAMP_REF="v0.1.0"`) and does **not** include unreleased changes unless `FIREDAMP_REF` is explicitly overridden.
+> **Release & Installer Tag Alignment (`0.2.1`):**
+> - Package metadata (`core/__init__.py`, `pyproject.toml`), `firedamp version`, SARIF telemetry, and `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) all use the authoritative `0.2.1` release version (matching the `0.2.x` release tag convention with no `v` prefix).
+> - **Source-checkout installation** installs the current checkout directly; **release-pinned `install.sh`** clones `0.2.1` by default unless `FIREDAMP_REF` is overridden.
 
 #### Transparent Setup from Source (Recommended for `main`)
 ```bash
@@ -166,11 +166,11 @@ firedamp --help
 #### Optional Release-Pinned Linux Installer Script
 For unattended setup on **Linux** (uses kernel `renameat2(RENAME_NOREPLACE)` atomic no-clobber publication), download the release-pinned script to a temporary file, inspect it, and run it:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pr60t/firedamp/v0.1.0/install.sh -o /tmp/firedamp-install.sh
+curl -fsSL https://raw.githubusercontent.com/pr60t/firedamp/0.2.1/install.sh -o /tmp/firedamp-install.sh
 less /tmp/firedamp-install.sh
 bash /tmp/firedamp-install.sh
 ```
-*(The installer defaults to ref `v0.1.0` — override with `FIREDAMP_REF` only when intentionally testing another branch/tag — validates Python 3.10+, refuses dirty local checkouts, enforces ancestor/symlink/ownership checks, and never overwrites pre-existing installation directories or launchers).*
+*(The installer defaults to ref `0.2.1` — override with `FIREDAMP_REF` only when intentionally testing another branch/tag — validates Python 3.10+, fails clearly if the requested ref cannot be obtained, refuses dirty local checkouts, enforces ancestor/symlink/ownership checks, and never overwrites pre-existing installation directories or launchers. To upgrade from `v0.1.0` or `0.2.0`, back up existing `~/.firedamp` and `~/.local/bin/firedamp` first—preserving any `~/.firedamp/identity_journals` directory—or install side-by-side via `FIREDAMP_INSTALL_DIR` and `FIREDAMP_BIN_DIR`.)*
 
 ### Live Scan Credentials & Identity Lifecycle
 Dry-run mode requires no credentials or network access:
@@ -277,7 +277,7 @@ Firedamp provides two isolated Docker differential lab harnesses:
 ```text
 .
 ├── core/                # Canary generation, reporter, policy, & authorization matrix
-│   ├── engine.py        # Cryptographic canary engine & zero-VRAM matcher
+│   ├── engine.py        # High-entropy UUID canary engine & deterministic matcher
 │   ├── matrix.py        # Read-only authorization matrix replay runner
 │   ├── policy.py        # Declarative Policy-as-Code evaluator
 │   ├── reporter.py      # Telemetry rendering, Firedamp Index & exports
@@ -297,7 +297,7 @@ Firedamp provides two isolated Docker differential lab harnesses:
 ├── docs/                # Reconciled audits, release checklist, & PR package
 ├── wiki/                # Technical guides and architecture documentation
 ├── cli.py               # Command-line interface entrypoint
-├── CHANGELOG.md         # Release notes & unreleased v0.2.0 preparation log
+├── CHANGELOG.md         # Release notes & v0.2.1 / v0.2.0 / v0.1.0 history
 ├── pyproject.toml       # PEP 621 package metadata & dependencies
 ├── .env.example         # Live credential environment variable template
 ├── CVE_AUDIT.md         # Historical 21-CVE forensic catalog audit (see docs/audits/README.md)

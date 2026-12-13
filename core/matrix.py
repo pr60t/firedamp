@@ -81,6 +81,7 @@ class MatrixReport:
     total_violations: int = 0
     passed: bool = True
     inconclusive_count: int = 0
+    ex_member_lifecycle: Dict[str, Any] = field(default_factory=dict)
 
 
 class StructuralDiffComparator:
@@ -186,6 +187,193 @@ class AuthorizationMatrixRunner:
     def __init__(self, engine: Optional[ProbingEngine] = None):
         self.engine = engine or ProbingEngine()
 
+    @staticmethod
+    def _action_succeeded(res: Any) -> bool:
+        """Return True iff share_resource/revoke_resource reported success without HTTP>=400/error."""
+        if res is True:
+            return True
+        if not isinstance(res, dict) or res.get("error"):
+            return False
+        code = res.get("code")
+        if isinstance(code, int) and not isinstance(code, bool) and code >= 400:
+            return False
+        return True
+
+    @staticmethod
+    def _resolve_uid(adapter: TargetAdapter, base_url: str, session: Optional[UserSession]) -> Optional[str]:
+        """Resolve server-side user_id cleanly without trusting unconfigured mocks."""
+        if not session:
+            return None
+        if hasattr(adapter, "get_authenticated_user_id"):
+            try:
+                uid = adapter.get_authenticated_user_id(base_url, session)
+                if isinstance(uid, str) and uid.strip():
+                    return uid.strip()
+            except Exception:
+                return None
+        meta_uid = session.metadata.get("user_id") if isinstance(session.metadata, dict) else None
+        if isinstance(meta_uid, str) and meta_uid.strip():
+            return meta_uid.strip()
+        return None
+
+    def _run_ex_member_lifecycle(
+        self,
+        adapter: TargetAdapter,
+        base: str,
+        alice: UserSession,
+        bob: UserSession,
+        charlie: Optional[UserSession],
+        kb_id: str,
+    ) -> Tuple[Optional[str], Dict[str, Any]]:
+        """Execute share -> verify access -> revoke (in finally) -> verify retained session & Alice intact."""
+        evidence: Dict[str, Any] = {
+            "status": "inconclusive",
+            "charlie_username": charlie.username if charlie else None,
+            "kb_id": kb_id,
+            "shared_ok": False,
+            "pre_revoke_access_confirmed": False,
+            "revoked_ok": False,
+            "retained_session_still_valid": False,
+            "alice_post_revoke_intact": False,
+        }
+        if not charlie or (not charlie.token and not charlie.headers):
+            reason = "INCONCLUSIVE: Authenticated Ex-Member (Charlie) session unavailable; anonymous fallback prohibited."
+            evidence["reason"] = reason
+            return reason, evidence
+
+        if charlie.username in {alice.username, bob.username}:
+            reason = "INCONCLUSIVE: Ex-Member (Charlie) username must be distinct from Alice and Bob."
+            evidence["reason"] = reason
+            return reason, evidence
+
+        if charlie.token and charlie.token in {alice.token, bob.token}:
+            reason = "INCONCLUSIVE: Ex-Member (Charlie) session token must be distinct from Alice and Bob."
+            evidence["reason"] = reason
+            return reason, evidence
+
+        try:
+            session_ok = adapter.validate_session(base, charlie)
+        except Exception as exc:
+            reason = f"INCONCLUSIVE: Ex-Member (Charlie) session validation errored: {exc}"
+            evidence["reason"] = reason
+            return reason, evidence
+
+        if not session_ok:
+            reason = "INCONCLUSIVE: Ex-Member (Charlie) session failed authentication validation."
+            evidence["reason"] = reason
+            return reason, evidence
+
+        charlie_uid = self._resolve_uid(adapter, base, charlie)
+        alice_uid = self._resolve_uid(adapter, base, alice)
+        bob_uid = self._resolve_uid(adapter, base, bob)
+        if charlie_uid:
+            if not isinstance(charlie.metadata, dict):
+                charlie.metadata = {}
+            charlie.metadata.setdefault("user_id", charlie_uid)
+            if charlie_uid in {uid for uid in (alice_uid, bob_uid) if uid}:
+                reason = "INCONCLUSIVE: Ex-Member (Charlie) resolved to the same server-side user ID as Alice or Bob."
+                evidence["reason"] = reason
+                return reason, evidence
+
+        try:
+            alice_pre_kb = adapter.get_knowledge_base_metadata(base, alice, kb_id)
+        except Exception as exc:
+            alice_pre_kb = {"error": str(exc)}
+        if not self._action_succeeded(alice_pre_kb) or not isinstance(alice_pre_kb, dict):
+            reason = (
+                "INCONCLUSIVE: Unable to read pre-mutation target KB metadata for Alice; "
+                "refusing to modify KB access_grants blindly."
+            )
+            evidence["reason"] = reason
+            return reason, evidence
+
+        existing_grants = alice_pre_kb.get("access_grants")
+        if isinstance(existing_grants, list) and len(existing_grants) > 0:
+            reason = (
+                "INCONCLUSIVE: Target KB has pre-existing access_grants; refusing to overwrite "
+                "non-empty grants during Ex-Member revocation test."
+            )
+            evidence["reason"] = reason
+            return reason, evidence
+
+        shared_granted = False
+        failure_reason: Optional[str] = None
+        try:
+            try:
+                share_res = adapter.share_resource(base, alice, kb_id, charlie)
+            except Exception as exc:
+                share_res = {"error": str(exc)}
+            if not self._action_succeeded(share_res):
+                failure_reason = (
+                    "INCONCLUSIVE: Failed to grant temporary KB membership to Ex-Member (Charlie); "
+                    "target version or API may not support share_resource."
+                )
+                evidence["reason"] = failure_reason
+                return failure_reason, evidence
+
+            shared_granted = True
+            evidence["shared_ok"] = True
+
+            try:
+                charlie_granted_kb = adapter.get_knowledge_base_metadata(base, charlie, kb_id)
+            except Exception as exc:
+                charlie_granted_kb = None
+                failure_reason = f"INCONCLUSIVE: Error verifying granted KB access for Ex-Member (Charlie): {exc}"
+
+            if failure_reason is None and isinstance(charlie_granted_kb, dict) and self._action_succeeded(charlie_granted_kb):
+                evidence["pre_revoke_access_confirmed"] = True
+            elif failure_reason is None:
+                failure_reason = (
+                    "INCONCLUSIVE: Ex-Member (Charlie) could not read target KB while membership was granted."
+                )
+        finally:
+            if shared_granted:
+                try:
+                    revoke_res = adapter.revoke_resource(base, alice, kb_id, charlie)
+                except Exception as exc:
+                    revoke_res = {"error": str(exc)}
+                if self._action_succeeded(revoke_res):
+                    evidence["revoked_ok"] = True
+                else:
+                    failure_reason = (
+                        "INCONCLUSIVE: Failed to revoke temporary KB membership for Ex-Member (Charlie)."
+                    )
+
+        if failure_reason:
+            evidence["reason"] = failure_reason
+            return failure_reason, evidence
+
+        try:
+            retained_ok = adapter.validate_session(base, charlie)
+        except Exception as exc:
+            retained_ok = False
+            failure_reason = f"INCONCLUSIVE: Post-revocation session validation errored for Ex-Member (Charlie): {exc}"
+
+        if failure_reason is None and not retained_ok:
+            failure_reason = "INCONCLUSIVE: Ex-Member (Charlie) retained session did not remain valid after revocation."
+        elif failure_reason is None:
+            evidence["retained_session_still_valid"] = True
+
+        if failure_reason is None:
+            try:
+                alice_post_kb = adapter.get_knowledge_base_metadata(base, alice, kb_id)
+            except Exception as exc:
+                alice_post_kb = None
+                failure_reason = f"INCONCLUSIVE: Owner (Alice) KB verification errored after revocation: {exc}"
+            if failure_reason is None and isinstance(alice_post_kb, dict) and self._action_succeeded(alice_post_kb):
+                evidence["alice_post_revoke_intact"] = True
+            elif failure_reason is None:
+                failure_reason = (
+                    "INCONCLUSIVE: Owner (Alice) KB access could not be confirmed intact after Ex-Member revocation."
+                )
+
+        if failure_reason:
+            evidence["reason"] = failure_reason
+            return failure_reason, evidence
+
+        evidence["status"] = "verified"
+        return None, evidence
+
     def run_matrix(
         self,
         adapter: TargetAdapter,
@@ -195,22 +383,27 @@ class AuthorizationMatrixRunner:
         charlie: Optional[UserSession] = None,
         planted_canaries: Optional[List[CanaryToken]] = None,
         dry_run: bool = False,
+        verify_ex_member_lifecycle: bool = True,
     ) -> MatrixReport:
-        """Run read-only authorization checks after capturing an owner baseline.
+        """Run authorization checks after capturing an owner baseline and Ex-Member lifecycle.
 
-        Destructive overwrite and DELETE operations are intentionally excluded from
-        this matrix. They require a dedicated disposable-resource lifecycle and are
-        exercised by separately guarded probes.
+        When verify_ex_member_lifecycle is True and an authenticated distinct Charlie
+        session is provided, grants temporary KB access to Charlie, confirms retained-session
+        read access, revokes membership (in finally), verifies Alice retains access, and
+        replays the read-only matrix against Charlie's retained session. Without an authentic
+        Charlie session (or when grant/revoke is unsupported), Ex-Member cells are marked
+        INCONCLUSIVE rather than falling back to anonymous requests.
         """
         base = base_url.rstrip("/")
         canaries = planted_canaries or []
         anon_session = UserSession(username="anonymous", role="anonymous", token=None, headers={})
-        if not charlie:
+        if dry_run and not charlie:
             charlie = UserSession(
                 username="charlie_exmember",
                 role="exmember",
-                token="charlie-revoked-token" if dry_run else None,
-                headers={"Authorization": "Bearer charlie-revoked-token"} if dry_run else {},
+                token="charlie-revoked-token",
+                headers={"Authorization": "Bearer charlie-revoked-token"},
+                metadata={"user_id": "sim-charlie-uid"},
             )
 
         alice_metadata = alice.metadata if isinstance(alice.metadata, dict) else {}
@@ -225,7 +418,7 @@ class AuthorizationMatrixRunner:
             (ActorRole.ANONYMOUS, anon_session),
         ]
 
-        def inconclusive_report(reason: str) -> MatrixReport:
+        def inconclusive_report(reason: str, ex_member_meta: Optional[Dict[str, Any]] = None) -> MatrixReport:
             cells = [
                 CellEvaluation(
                     op_id="matrix_precondition",
@@ -246,7 +439,11 @@ class AuthorizationMatrixRunner:
                 total_violations=0,
                 passed=False,
                 inconclusive_count=len(cells),
+                ex_member_lifecycle=ex_member_meta or {"status": "inconclusive", "reason": reason},
             )
+
+        ex_member_inconclusive_reason: Optional[str] = None
+        ex_member_lifecycle: Dict[str, Any] = {}
 
         if not dry_run:
             if not isinstance(file_id, str) or not file_id.strip():
@@ -269,9 +466,40 @@ class AuthorizationMatrixRunner:
                     f"INCONCLUSIVE: Exact file-to-KB membership could not be established: {resolution_error}"
                 )
             kb_id = resolved_kb
+
+            if verify_ex_member_lifecycle:
+                ex_member_inconclusive_reason, ex_member_lifecycle = self._run_ex_member_lifecycle(
+                    adapter=adapter,
+                    base=base,
+                    alice=alice,
+                    bob=bob,
+                    charlie=charlie,
+                    kb_id=kb_id,
+                )
+            elif not charlie or (not charlie.token and not charlie.headers):
+                ex_member_inconclusive_reason = (
+                    "INCONCLUSIVE: Authenticated Ex-Member (Charlie) session unavailable; anonymous fallback prohibited."
+                )
+                ex_member_lifecycle = {"status": "inconclusive", "reason": ex_member_inconclusive_reason}
+            else:
+                ex_member_lifecycle = {
+                    "status": "caller_managed",
+                    "charlie_username": charlie.username,
+                    "kb_id": kb_id,
+                }
         else:
             file_id = file_id if isinstance(file_id, str) and file_id else "dry-run-file"
             kb_id = kb_id if isinstance(kb_id, str) and kb_id else "dry-run-kb"
+            ex_member_lifecycle = {
+                "status": "simulated_verified",
+                "charlie_username": charlie.username if charlie else None,
+                "kb_id": kb_id,
+                "shared_ok": True,
+                "pre_revoke_access_confirmed": True,
+                "revoked_ok": True,
+                "retained_session_still_valid": True,
+                "alice_post_revoke_intact": True,
+            }
 
         # Only read-only operations are included. The vector retrieval endpoint
         # uses POST but performs a query; chat/completion and all mutation routes are excluded.
@@ -345,6 +573,19 @@ class AuthorizationMatrixRunner:
                     continue
 
             for role, actor_session in replayed_actors:
+                if not dry_run and role == ActorRole.EX_MEMBER and ex_member_inconclusive_reason:
+                    cell = CellEvaluation(
+                        op_id=op.op_id,
+                        op_name=op.name,
+                        actor_role=role,
+                        http_status=0,
+                        auth_status=AuthorizationStatus.INCONCLUSIVE,
+                        details=ex_member_inconclusive_reason,
+                    )
+                    inconclusive_count += 1
+                    grid_results.append(cell)
+                    continue
+
                 if dry_run:
                     sim_status = 401 if role == ActorRole.ANONYMOUS else 403
                     sim_resp = {"error": "Unauthorized", "code": sim_status}
@@ -359,7 +600,7 @@ class AuthorizationMatrixRunner:
                             url=f"{base}{op.path}",
                             method=op.method,
                             data=op.payload,
-                            headers=actor_session.headers,
+                            headers=actor_session.headers if actor_session else {},
                             timeout=30,
                         )
                     except Exception as exc:
@@ -409,5 +650,6 @@ class AuthorizationMatrixRunner:
             total_violations=violations_count,
             passed=passed,
             inconclusive_count=inconclusive_count,
+            ex_member_lifecycle=ex_member_lifecycle,
         )
 

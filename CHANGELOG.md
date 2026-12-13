@@ -5,9 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (Preparing v0.2.0)
+## [Unreleased] (Preparing 0.2.1)
 
-> **Version Metadata Note:** Package metadata remains `0.1.0` (`pyproject.toml`, `core/__init__.py`, `cli.py`, and `install.sh` ref `v0.1.0`) until the maintainer approves and tags the `v0.2.0` release.
+### Fixed
+- **Genuine Ex-Member (Charlie) Lifecycle (`core/matrix.py`, `core/identity.py`, `cli.py`)**: Removed anonymous fallback for Charlie in live `auth-matrix` scans; added genuine Charlie provisioning (`firedamp_charlie_<suffix>` in `--identity-mode provision` for `auth-matrix`/`all`) and optional `FIREDAMP_CHARLIE_USERNAME`/`FIREDAMP_CHARLIE_PASSWORD` support in Mode A; enforced temporary KB share -> pre-revocation read confirmation -> `try/finally` revocation -> retained-session validation & replay -> post-revocation owner (Alice) integrity verification, classifying missing/unsupported Ex-Member lifecycle cleanly as `INCONCLUSIVE`.
+- **Canary Security Terminology & Benchmark Claims (`core/engine.py`, `tests/benchmark_ladder.py`, docs/wiki)**: Clarified that canary tokens are high-entropy UUID-based identifiers with unkeyed SHA-256 format checksum validation and deterministic exact-token matching (not cryptographic signatures or keyed HMACs), hardened `CanaryToken.verify()` segment/UUID validation, and replaced universal false-positive/miss guarantees with explicit observed 5-release / 7-CVE benchmark denominators (`total_expected_cves`, `total_detected_cves`).
+- **Honest Reporter Status Semantics (`core/reporter.py`, `cli.py`)**: Replaced `CLEAR` output on skipped scans with explicit four-state reporting (`CLEAR`, `PARTIAL`, `INCOMPLETE`, `GAS DETECTED`) across JSON, Markdown, SARIF, and Rich terminal panels; ensured confirmed leaks are never masked by partial/incomplete probes; propagated `auth-matrix` `ENFORCED` and `INCONCLUSIVE`/`ANOMALY` cells into `AuditSummary` and `--require-complete` enforcement.
+- **Single-Source Version & Installer Alignment (`core/__init__.py`, `pyproject.toml`, `cli.py`, `core/reporter.py`, `core/target.py`, `install.sh`)**: Set `core.__version__ = "0.2.1"` with dynamic PEP 621 metadata in `pyproject.toml`; updated `firedamp version`, SARIF `semanticVersion`, `RemoteTargetManager` health-check `User-Agent`, `README.md`, and `wiki/` installation docs to resolve dynamically and target `0.2.1` (matching the `0.2.x` no-`v` tag convention); updated `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) to fail clearly when a requested ref cannot be obtained and preserve upgrade guidance for `v0.1.0`/`0.2.0`.
+
+## [0.2.0] - 2026-12-13
+
+> **Historical Note:** Published tag `0.2.0` (`a194e99`, PR #7) retained `0.1.0` package metadata prior to the `0.2.1` corrective release.
 
 ### Security Improvements
 - **Fail-Closed CVE Probe & Matrix Classification (`probes/cves/`, `core/engine.py`, `core/policy.py`)**: Treated transport errors, HTTP 5xx, and unexpected 4xx responses (anything outside explicit expected authorization/validation codes) as `INCONCLUSIVE` rather than `CLEAN`; fixed `FiredampPolicy.evaluate()` to read `CellEvaluation.auth_status` when reporting matrix violations; prevented echoed `/process/files/batch` payloads from causing false-positive `COMPROMISED` results during `CVE-2026-45398` owner readback.

@@ -338,6 +338,8 @@ class BenchmarkSuiteReport:
     simulated_scenario_pass_rate: float
     total_false_positives: int
     mean_execution_time_seconds: float
+    total_expected_cves: int = 0
+    total_detected_cves: int = 0
     results: List[VersionBenchmarkResult] = field(default_factory=list)
     write_side_differential: Dict[str, Any] = field(default_factory=dict)
 
@@ -351,6 +353,8 @@ class BenchmarkSuiteReport:
             "target_mode": self.target_mode,
             "benchmark_note": self.benchmark_note,
             "total_versions_tested": self.total_versions_tested,
+            "total_expected_cves": self.total_expected_cves,
+            "total_detected_cves": self.total_detected_cves,
             "simulated_scenario_pass_rate_pct": round(self.simulated_scenario_pass_rate, 2),
             "cve_detection_rate_pct": round(self.simulated_scenario_pass_rate, 2),
             "total_false_positives": self.total_false_positives,
@@ -512,6 +516,8 @@ def run_benchmark_ladder() -> BenchmarkSuiteReport:
         target_mode="simulated_in_memory",
         benchmark_note="In-memory behavioral simulation benchmark verifying probe detection boundaries. Not live container execution.",
         total_versions_tested=len(ladder_tags),
+        total_expected_cves=total_expected_cves,
+        total_detected_cves=total_detected_cves,
         simulated_scenario_pass_rate=detection_rate,
         total_false_positives=total_false_positives,
         mean_execution_time_seconds=mean_duration,
@@ -549,8 +555,8 @@ def render_benchmark_report(report: BenchmarkSuiteReport) -> None:
     console.print(
         "[bold yellow][!] Benchmark Notice:[/bold yellow] "
         "[dim]This benchmark runs against in-memory behavioral simulations (VersionLadderSimulatedAdapter) "
-        "to verify deterministic probe gating and zero false positive guarantees. Live container deployment validation "
-        "requires an external Docker daemon.[/dim]\n"
+        "to evaluate deterministic probe gating across the 5 modeled releases (not a universal guarantee). "
+        "Live container deployment validation requires an external Docker daemon.[/dim]\n"
     )
 
     summary_table = Table(
@@ -563,8 +569,14 @@ def render_benchmark_report(report: BenchmarkSuiteReport) -> None:
 
     summary_table.add_row("Execution Mode", "Simulated In-Memory (No Live Containers)")
     summary_table.add_row("Total Releases Audited", str(report.total_versions_tested))
-    summary_table.add_row("Simulated Scenario Pass Rate", f"{report.simulated_scenario_pass_rate:.1f}% (Zero Misses)")
-    summary_table.add_row("False Positive Count", f"{report.total_false_positives} (Zero False Alarms)")
+    summary_table.add_row(
+        "Simulated Scenario Pass Rate",
+        f"{report.simulated_scenario_pass_rate:.1f}% ({report.total_detected_cves}/{report.total_expected_cves} expected CVEs)",
+    )
+    summary_table.add_row(
+        "False Positive Count",
+        f"{report.total_false_positives} (observed across {report.total_versions_tested}-release simulation)",
+    )
     summary_table.add_row("Mean Execution Time per Suite", f"{report.mean_execution_time_seconds:.4f}s")
 
     console.print(summary_table, "\n")

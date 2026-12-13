@@ -3,7 +3,7 @@ Firedamp: Canaries for your RAG stack.
 Automated cross-tenant data leakage detection and isolation auditing.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 from .engine import CanaryToken, DecoyDocument, ProbingEngine, ProbeResult, LeakSeverity
 from .target import TargetEnvironment, BaseTargetManager, OpenWebUIContainerManager, DockerTargetManager
