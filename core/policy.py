@@ -198,7 +198,7 @@ class FiredampPolicy:
             for cell in getattr(matrix_report, "grid", []):
                 if getattr(cell, "is_violation", False):
                     violations.append(
-                        f"Authorization matrix bypass: Operation '{cell.op_name}' permitted for role '{cell.actor_role.value}' ({cell.verdict.value})"
+                        f"Authorization matrix bypass: Operation '{cell.op_name}' permitted for role '{cell.actor_role.value}' ({cell.auth_status.value})"
                     )
 
         passed = len(violations) == 0

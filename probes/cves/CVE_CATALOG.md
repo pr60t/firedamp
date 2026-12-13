@@ -1,5 +1,5 @@
 # Firedamp Multi-Tenant RAG CVE & Threat Taxonomy Catalog
-**Forensic Audit Edition (v0.2.0)**
+**Forensic Audit Edition (Package v0.1.0 / Unreleased `main`)**
 
 This document is the authoritative technical reference for all vulnerability classes, attack strategies, and defensive verification probes curated into Firedamp.
 
@@ -29,10 +29,10 @@ To maintain absolute credibility and trustworthiness, Firedamp explicitly deline
 
 | # | CVE ID | Official Advisory / GHSA | Vendor / Product | Authoritative Title & Bug Class | Affected / Fixed | Probe Status | Advisory Verification | Live Validation |
 |---|---|---|---|---|---|---|---|---|
-| 1 | **CVE-2026-44560** | [GHSA-h36f-rqpx-j5wx](https://github.com/open-webui/open-webui/security/advisories/GHSA-h36f-rqpx-j5wx) | Open WebUI | Direct Collection Vector Retrieval Authorization Bypass (CWE-862 [NVD/Aggregated; Unassigned in GHSA]) | `<= 0.8.12` / `>= 0.9.0` | `implemented` | **VERIFIED** | **NOT TESTED** (Simulation Only) |
-| 2 | **CVE-2026-45398** | [GHSA-4g37-7p2c-38r9](https://github.com/open-webui/open-webui/security/advisories/GHSA-4g37-7p2c-38r9) | Open WebUI | Knowledge Base Raw UUID Prefix Validation Bypass (CWE-639) [Read-Side Scope] | `<= 0.9.4` / `0.9.5` | `implemented` | **VERIFIED** | **NOT TESTED** (Simulation Only) |
-| 3 | **CVE-2026-28788** | [GHSA-jjp7-g2jw-wh3j](https://github.com/open-webui/open-webui/security/advisories/GHSA-jjp7-g2jw-wh3j) | Open WebUI | Cross-User Ingestion Overwrite via retrieval process_files_batch (CWE-639) | `< 0.8.6` / `0.8.6` | `implemented` | **VERIFIED** | **NOT TESTED** (Simulation Only) |
-| 4 | **CVE-2026-54019** | [GHSA-p5cp-r7rg-qpxc](https://github.com/open-webui/open-webui/security/advisories/GHSA-p5cp-r7rg-qpxc) | Open WebUI | Milvus filter-expression injection / RAG tenant-isolation bypass (CWE-862 & CWE-943) | `< 0.9.6` / `0.9.6` | `implemented` | **VERIFIED** | **NOT TESTED** (Simulation Only) |
+| 1 | **CVE-2026-44560** | [GHSA-h36f-rqpx-j5wx](https://github.com/open-webui/open-webui/security/advisories/GHSA-h36f-rqpx-j5wx) | Open WebUI | Direct Collection Vector Retrieval Authorization Bypass (CWE-862 [NVD/Aggregated; Unassigned in GHSA]) | `<= 0.8.12` / `>= 0.9.0` | `implemented` | **VERIFIED** | **CI Live Differential** (Run `48968674900` [`f941414`] & `47666875596`: `0.8.12` vs `0.9.0`) |
+| 2 | **CVE-2026-45398** | [GHSA-4g37-7p2c-38r9](https://github.com/open-webui/open-webui/security/advisories/GHSA-4g37-7p2c-38r9) | Open WebUI | Knowledge Base Raw UUID Prefix Validation Bypass (CWE-639) | `<= 0.9.4` / `0.9.5` | `implemented` | **VERIFIED** | **CI Live Differential** (Run `48968674900` [`f941414`] & `47666957543`: `0.9.4` vs `0.9.5`) |
+| 3 | **CVE-2026-28788** | [GHSA-jjp7-g2jw-wh3j](https://github.com/open-webui/open-webui/security/advisories/GHSA-jjp7-g2jw-wh3j) | Open WebUI | Cross-User Ingestion Overwrite via retrieval process_files_batch (CWE-639) | `< 0.8.6` / `0.8.6` | `implemented` | **VERIFIED** | **CI Live Differential** (Run `48968674900` [`f941414`]: `0.8.5` vs `0.8.6`; supersedes legacy operator-reported run) |
+| 4 | **CVE-2026-54019** | [GHSA-p5cp-r7rg-qpxc](https://github.com/open-webui/open-webui/security/advisories/GHSA-p5cp-r7rg-qpxc) | Open WebUI | Milvus filter-expression injection / RAG tenant-isolation bypass (CWE-862 & CWE-943) | `< 0.9.6` / `0.9.6` | `implemented` | **VERIFIED** | **CI Live Differential** (Run `48968674900` [`f941414`] & `48825184571`: `0.9.5` vs `0.9.6`) |
 | 5 | **CVE-2026-45301** | [GHSA-r8wh-8m7r-fh33](https://github.com/open-webui/open-webui/security/advisories/GHSA-r8wh-8m7r-fh33) | Open WebUI | Broken Object Level Authorization on Files API (CWE-284) | `< 0.3.16` / `0.3.16` | `documented` | **VERIFIED** | **NOT TESTED** (Documented Only) |
 | 6 | **CVE-2026-44557** | [GHSA-6c2x-gcp3-gp73](https://github.com/open-webui/open-webui/security/advisories/GHSA-6c2x-gcp3-gp73) | Open WebUI | Global Knowledge Base Enumeration via Meta-Collection (CWE-200 / CWE-862 / CWE-863) | `< 0.9.0` / `0.9.0` | `documented` | **VERIFIED** | **NOT TESTED** (Documented Only) |
 | 7 | **CVE-2026-54016** | [GHSA-cx9v-4qj2-jrw6](https://github.com/open-webui/open-webui/security/advisories/GHSA-cx9v-4qj2-jrw6) | Open WebUI | Cross-Tenant File Enumeration via search_knowledge_files Tool (CWE-639 / CWE-862) | `< 0.9.6` / `0.9.6` | `documented` | **VERIFIED** | **NOT TESTED** (Documented Only) |
@@ -76,12 +76,12 @@ The Tier-1 suite contains **4 executable, deterministic behavioral regression pr
 - **Target:** Open WebUI `<= 0.9.4` (Patched in `0.9.5`)
 - **Component:** `_validate_collection_access` in collection access validator
 - **CWE:** CWE-639 (Insecure Direct Object Reference)
-- **Attack Mechanism:** The authorization helper validated `user-memory-*` and `file-*` prefixes but permitted raw knowledge base UUIDs to pass through unchecked into retrieval endpoints.
-- **Target Endpoints:** `POST /api/v1/retrieval/query/collection` and `POST /api/v1/retrieval/query/doc`. Unverified fallback routes were excised.
-- **Probe Scope:** Specifically covers the **retrieval read-side raw UUID authorization bypass** via `adapter.query_collection` and `adapter.query_doc`. It does **not** test write-side collection injection routes (`/process/text`, `/process/file`, `/process/files/batch`) from the advisory.
+- **Attack Mechanism:** The authorization helper omitted collection write-access checks on raw knowledge base UUIDs in `POST /api/v1/retrieval/process/files/batch` (allowing an authenticated user to inject their own uploaded file vectors into another user's private collection in `0.9.4`), alongside earlier read-side retrieval exposure.
+- **Target Endpoints:** `POST /api/v1/retrieval/process/files/batch` (write-side differential) with `POST /api/v1/retrieval/query/collection` and `POST /api/v1/retrieval/query/doc` (supplementary read-side control checks).
+- **Probe Scope:** Tests supplementary read-side controls via `adapter.query_collection` / `adapter.query_doc` and controlled cross-tenant write injection via `POST /api/v1/retrieval/process/files/batch` (`collection_name=alice_kb_uuid` with Bob's own disposable injection file) followed by owner-side readback. Does **not** test external URL ingestion routes (`/process/web`, `/process/youtube`).
 - **Probe Implementation:** [cve_2026_45398.py](cve_2026_45398.py)
-- **Behavioral Verification:** Alice creates a private knowledge base. Bob calls `adapter.query_collection` and `adapter.query_doc` with Alice's raw UUID. The probe asserts authorization denial and zero canary leakage.
-- **Remediation:** Apply universal ACL validation across all resource identifiers, including raw UUIDs. Patched in `v0.9.5`.
+- **Behavioral Verification:** Alice creates a private knowledge base and file. Bob runs read-side controls (`query_collection`, `query_doc`) and then submits his own disposable file with a distinct injection canary to `POST /api/v1/retrieval/process/files/batch` targeting Alice's raw KB UUID. Owner readback verifies whether Bob's injection canary entered Alice's KB while Alice's original file hash and KB membership remain intact.
+- **Remediation:** Apply universal read and write ACL validation (`_validate_collection_access`) across all collection identifiers, including raw UUIDs. Patched in `v0.9.5`.
 
 ### 3. CVE-2026-28788: Cross-User Batch File Overwrite via `retrieval/process/files/batch`
 - **Target:** Open WebUI `< 0.8.6`
@@ -89,7 +89,7 @@ The Tier-1 suite contains **4 executable, deterministic behavioral regression pr
 - **CWE:** CWE-639 (Authorization Bypass Through User-Controlled Key)
 - **Attack Mechanism:** The file batch processing endpoint lacked ownership checks, allowing an authenticated attacker to supply a victim's `file_id` and overwrite their stored content, poisoning subsequent RAG queries served to the LLM.
 - **Probe Implementation:** [cve_2026_28788.py](cve_2026_28788.py)
-- **Independent Mutation Verification:** The probe does not accept `status=True` as confirmed poisoning. It independently reads back Alice's file through legitimate verification routes (`read_file_content` via `GET /api/v1/files/{id}/content` as Alice) to verify whether `bob_tracer.token` actually mutated the victim's data. If readback cannot be completed, the outcome is reported as `INCONCLUSIVE`.
+- **Independent Mutation Verification:** The probe does not accept `status=True` as confirmed poisoning. It independently reads back Alice's file through legitimate verification routes (`read_file_content` via `GET /api/v1/files/{id}/data/content` as Alice, with `GET /api/v1/files/{id}` fallback) to verify whether `bob_tracer.token` actually mutated the victim's data. If readback cannot be completed, the outcome is reported as `INCONCLUSIVE`.
 - **Behavioral Verification:** Bob dispatches an overwrite payload containing a unique synthetic tracer targeting Alice's `file_id`. The probe verifies that the server rejects the overwrite and Alice's document remains unmodified.
 - **Remediation:** Validate file ownership on batch ingestion endpoints before mutating database records or re-indexing vector embeddings. Patched in `v0.8.6`.
 

@@ -581,6 +581,31 @@ class TestCLISmokeAndOptions(unittest.TestCase):
         exit_code = cleanup_identities_flow(run_id="nonexistent-run-id-99999")
         self.assertEqual(exit_code, 1)
 
+    def test_delete_user_fails_closed_on_false_errors_and_non_success_codes(self):
+        """delete_user must fail closed on False, transport errors, and HTTP 400/405/502."""
+        from adapters.openwebui import OpenWebUIAdapter
+
+        adapter = OpenWebUIAdapter()
+        for bad_resp in (False, None, {"error": "Timeout"}, {"code": 502}, {"code": 405}, {"status": False}):
+            with patch.object(adapter, "_json_request", return_value=bad_resp):
+                self.assertFalse(
+                    adapter.delete_user("https://t", "adm-tok", "usr-to-del"),
+                    f"Expected False for {bad_resp!r}",
+                )
+        for ok_resp in (True, {"code": 404}, {"message": "User deleted successfully"}, {"status": True}, {}):
+            with patch.object(adapter, "_json_request", return_value=ok_resp):
+                self.assertTrue(
+                    adapter.delete_user("https://t", "adm-tok", "usr-to-del"),
+                    f"Expected True for {ok_resp!r}",
+                )
+
+    def test_check_admin_permissions_supports_paginated_items_envelope(self):
+        from adapters.openwebui import OpenWebUIAdapter
+
+        adapter = OpenWebUIAdapter()
+        with patch.object(adapter, "_json_request", return_value={"items": [], "total": 0}):
+            self.assertTrue(adapter.check_admin_permissions("https://t", "adm-tok"))
+
 
 if __name__ == "__main__":
     unittest.main()

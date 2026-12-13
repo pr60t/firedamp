@@ -5,31 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] (Preparing v0.2.0)
 
-### Security
-- **Test Identity Lifecycle Architecture (`core/identity.py`, `cli.py`, `adapters/openwebui/user_mgmt.py`, `tests/test_identity_lifecycle.py`)**:
-  - Implemented default Mode A (`--identity-mode existing`) with pre-network validation, distinct server-side user ID enforcement, and operator account preservation (operator accounts are never deleted).
-  - Implemented optional Mode B (`--identity-mode provision --confirm-provisioning`) requiring explicit confirmation, administrative preflight verification, cryptographically secure random password generation via `secrets` module, run-scoped unique usernames, strictly unprivileged role assignment, and ordered teardown (Bob, then Alice) with post-deletion verification.
-  - Implemented atomic, permission-hardened audit journaling (`IdentityJournal`) with mode `0600` on files, mode `0700` on directories, and atomic replacement via temporary file swap. Strictly excludes passwords and authentication tokens from journal persistence and logging.
-  - Added `firedamp cleanup-identities --run-id <RUN_ID>` command for interrupted-run recovery and clean decommissioning of orphaned test accounts.
-  - Added guaranteed `try/finally` identity cleanup across successful scans, authentication failures, probe/report exceptions, and interruptible execution; cleanup now refuses to mark a run `cleaned` unless every run-scoped deletion is verified server-side.
-  - Hardened recovery journal processing with schema-version, run-ID, target URL/adapter binding, expected run-scoped username, ordinary-role, and duplicate/conflicting user-ID validation. Live server-side account identity is re-verified before each deletion, and forged or mismatched journals are refused while operator identities remain untouched.
-  - Made journal storage fail closed on symlinked paths, unsafe permissions/ownership, and concurrent or interrupted updates; removed the insecure temporary-directory fallback and added exclusive locking, `O_NOFOLLOW` reads, and atomic writes.
-  - Persisted pre-creation identity intents (exact username, email, role, run ID, target, adapter) before every account-creation request, so recovery can resolve server-created accounts whose user IDs were never journaled. Intent resolution requires exactly one exact canonical-username server match; absent or multiple matches fail closed and preserve the journal.
-  - Replaced single-page user-list deletion verification with authoritative direct lookup plus exhaustively verified pagination; incomplete, malformed, forbidden, or ambiguous verification leaves cleanup unverified and the journal actionable.
-  - Required an exact canonical server-side username (plus matching user ID and ordinary role) before deletion. Display-name-only matching is refused; Open WebUI deployments that expose no canonical username field now fail closed with a documented limitation instead of weakening the check.
-  - Made dry-run cleanup strictly read-only so it never mutates the journal or overwrites an existing `cleaned` status with `simulated_cleanup`, and added focused regression coverage in `tests/test_identity_hardening.py` and `tests/test_identity_lifecycle.py`.
-- **Atomic Launcher Publication (`install.sh`)**: Replaced unsafe shell redirection (`cat > "$LAUNCHER"`) with independent staging and kernel-enforced `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` atomic publication. Added ancestor symlink, ownership, and permission validation, and safe partial-install reporting if application publication succeeds but launcher publication fails.
-- **Removed Hardcoded Live Credentials (`cli.py`, `adapters/openwebui/auth.py`)**: Replaced hardcoded `alice_owner` / `bob_attacker` live passwords with explicit environment configuration (`FIREDAMP_ALICE_PASSWORD`, `FIREDAMP_BOB_PASSWORD`, `.env.example`), pre-network validation, non-echoing/redacted error logging, and `_NoRedirectHandler` to prevent cross-origin Bearer token forwarding.
-- **HTTPS Enforcement (`core/target.py`)**: Required `https://` for non-loopback live targets unless `--allow-insecure-http` is explicitly supplied.
+> **Version Metadata Note:** Package metadata remains `0.1.0` (`pyproject.toml`, `core/__init__.py`, `cli.py`, and `install.sh` ref `v0.1.0`) until the maintainer approves and tags the `v0.2.0` release.
 
-### Fixed
-- **Fail-Closed Adapter Selection (`cli.py`)**: Removed broad exception fallback to `OpenWebUIAdapter` on unknown targets or adapter initialization failures.
-- **Explicit Probe Status Taxonomy (`core/engine.py`, `core/reporter.py`, `core/policy.py`, `probes/cves/__init__.py`)**: Added `ProbeStatus` (`CLEAN`, `COMPROMISED`, `INCONCLUSIVE`, `SKIPPED`), tracked executed/clean/compromised/inconclusive/skipped totals in summaries and SARIF/Markdown/JSON outputs, and added `--require-complete` and `require_complete_execution` policy thresholds.
-- **Installer Release Pinning (`install.sh`)**: Pinned remote clones to `v0.1.0` by default (overridable via `FIREDAMP_REF`) and refused dirty local Git checkouts.
-- **CI & Wiki Workflows (`.github/workflows/`)**: Added `.github/workflows/ci.yml` (Python 3.10–3.12 test, compile, shellcheck, and packaging matrix) and `.github/dependabot.yml`; converted `.github/workflows/audit.yml` into a non-SARIF-uploading simulation smoke test; updated `.github/workflows/sync-wiki.yml` to mirror deletions via `rsync --delete` and fail closed on clone/push errors.
-- **Audit & Documentation Reconciliation**: Archived `FINAL_AUDIT.md` and `FINAL_AUDIT_REMEDIATION.md` under `docs/audits/archive/`, added `docs/audits/README.md` with dated CVE validation status and reconciled finding register, and removed local `file://` links from `wiki/`.
+### Security Improvements
+- **Fail-Closed CVE Probe & Matrix Classification (`probes/cves/`, `core/engine.py`, `core/policy.py`)**: Treated transport errors, HTTP 5xx, and unexpected 4xx responses (anything outside explicit expected authorization/validation codes) as `INCONCLUSIVE` rather than `CLEAN`; fixed `FiredampPolicy.evaluate()` to read `CellEvaluation.auth_status` when reporting matrix violations; prevented echoed `/process/files/batch` payloads from causing false-positive `COMPROMISED` results during `CVE-2026-45398` owner readback.
+- **Test Identity Lifecycle & Recovery (`core/identity.py`, `cli.py`, `adapters/openwebui/user_mgmt.py`)**:
+  - Added default Mode A (`--identity-mode existing`, preserving operator accounts) and optional Mode B (`--identity-mode provision --confirm-provisioning`) with `secrets`-generated passwords, pre-creation intent persistence, `0600`/`0700` locked audit journals, guaranteed `try/finally` teardown, and `firedamp cleanup-identities --run-id <RUN_ID>`.
+  - Enforced canonical server-side username + user ID + ordinary-role matching, exhaustive pagination/direct-lookup deletion verification, strict refusal on display-name-only APIs, and read-only `--dry-run` cleanup.
+- **Credential, Redirect & Secret Redaction Hardening (`cli.py`, `adapters/openwebui/`, `core/target.py`, `core/reporter.py`)**: Removed hardcoded live passwords in favor of environment variables (`.env.example`); enforced `https://` for non-loopback targets unless `--allow-insecure-http` is explicitly supplied; switched uploads and HTTP clients to `_NO_REDIRECT_OPENER` to prevent cross-origin Bearer/cookie forwarding; scrubbed JWTs, cookies, URL credentials, and Bearer tokens across JSON, Markdown, SARIF, CLI alerts, and cleanup logs while preserving `CANARY-FRDP-*` tokens.
+
+### Open WebUI Adapter Improvements
+- **Private Collection ACLs & Processing Readiness (`adapters/openwebui/ingest.py`, `adapters/openwebui/lifecycle.py`, `adapters/openwebui/query.py`, `adapters/openwebui/user_mgmt.py`)**:
+  - Replaced legacy `"access_control": None` with explicit `"access_grants": []` on `/api/v1/knowledge/create` and wired `share_resource`/`revoke_resource` to `POST /api/v1/knowledge/{id}/access/update` (`KnowledgeAccessGrantsForm`).
+  - Hardened `_wait_for_file_ready()` against HTTP 401/403 and HTTP 500 fallback false-readiness; made `_parse_chat_response()` null-safe for `choices[0]` / `message`; stopped `read_file_content()` from coercing `data.content=None` to `"None"`; made `delete_file()`, `delete_user()`, and `check_admin_permissions()` fail closed on `>= 400` or missing credentials.
+
+### New and Corrected CVE Probes
+- **Four Hardened Tier-1 Open WebUI Regression Probes (`probes/cves/`)**:
+  - `CVE-2026-44560` (`<= 0.8.12` / `0.9.0`): Direct collection retrieval bypass via chat completion `files` attachments (strict 403 allowlist).
+  - `CVE-2026-45398` (`<= 0.9.4` / `0.9.5`): Knowledge base raw UUID prefix bypass covering `POST /api/v1/retrieval/process/files/batch` write-side collection injection plus read-side controls and owner readback isolation.
+  - `CVE-2026-28788` (`< 0.8.6` / `0.8.6`): Cross-user batch file overwrite with resolved `file_id` tracking, trusted scan registry gating, and authorized owner readback verification.
+  - `CVE-2026-54019` (`< 0.9.6` / `0.9.6`): Milvus multitenancy filter-expression injection (`precondition: milvus_multitenancy`) with strict `400`/`403` rejection handling.
+
+### Differential Validation Capabilities
+- **Multi-CVE Isolated Docker Live Lab (`tests/integration/openwebui_cve_lab/`)**:
+  - Extended differential container validation across all four Tier-1 Open WebUI CVE pairs (`0.8.5` vs `0.8.6`, `0.8.12` vs `0.9.0`, `0.9.4` vs `0.9.5`, and `0.9.5` vs `0.9.6` under live `etcd` + `minio` + `milvus-standalone` multitenancy) with loopback-only bindings, deterministic local OpenAI-compatible LLM/embeddings (`mock_llm.py`), runtime `@sha256:` digest resolution, owner-baseline retrieval polling, and run-scoped Docker resource cleanup (`remaining_run_resources=0`).
+  - Verified `GENUINE_DIFFERENTIAL_PASS` across all 4 pairs in `pr60t/firedamp-validation` CI run `48968674900` against validated commit `f9414147985d6be1e1b76771f74169b747535030` (alongside historical single-CVE runs `47666875596`, `47666957543`, and `48825184571`).
+
+### Evidence Integrity and Verification
+- **Schema-v2.0 Provenance & Integrity (`tests/integration/openwebui_cve_lab/provenance.py`)**:
+  - Added `manifest.json` and `SHA256SUMS.txt` generation and deterministic verification (`verify_ci_evidence_tree()`), explicitly separating `simulation`, `locally_reproduced_live`, `ci_generated_live`, `operator_reported`, and `independently_authenticated` tiers without claiming external origin authentication from SHA-256 digests alone.
+
+### Installer and CLI Improvements
+- **Atomic Linux Installer (`install.sh`)**: Replaced unsafe redirection with kernel-enforced `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` atomic launcher publication, ancestor symlink/ownership validation, dirty-checkout refusal, and release-tag pinning (`v0.1.0`).
+- **Explicit CLI Coverage & Fail-Closed Target Selection (`cli.py`, `core/reporter.py`)**: Added `ProbeStatus` (`CLEAN`, `COMPROMISED`, `INCONCLUSIVE`, `SKIPPED`), `--require-complete` / `require_complete_execution`, non-clean coverage tables in Markdown/JSON/SARIF reports, lazy `IdentityManager` initialization for `--dry-run`, and removal of broad adapter exception fallbacks.
+
+### Testing and Packaging
+- **Offline Verification & Packaging (`tests/`, `MANIFEST.in`, `.github/workflows/`)**:
+  - Expanded offline test suites (`495` unit/regression tests, `115` CVE-2026-28788 simulation tests, `23` installer safety tests, and the 5-release version ladder benchmark) and verified clean `sdist` (`495` tests in extracted archive) and isolated `wheel` CLI installation (`cve_catalog.json` package data included).
+  - Added `.github/workflows/ci.yml`, `.github/dependabot.yml`, and manual `.github/workflows/live-validation.yml`.
+
+### Known Limitations
+- **Scope**: Executable coverage currently targets 4 specific Open WebUI CVE regressions (plus 7 documented reference records in the 21-entry catalog); Firedamp has not audited every vulnerability in upstream Open WebUI or non-Open WebUI platforms.
+- **Write-Mutation Fixture Reset (`reset_fixture.py`)**: Legacy single-CVE fixture restoration restores file content and requests vector removal (`RESTORED_CONTENT_AND_MEMBERSHIP_VECTOR_UNVERIFIED`, `verified_vector_cleanup: false`); ephemeral Docker lab runs (`openwebui_cve_lab`) avoid residual state via full run-scoped container/volume teardown (`remaining_run_resources=0`).
+- **Display-Name-Only User APIs**: In `--identity-mode provision`, Open WebUI deployments that omit canonical username fields fail closed and refuse automated account deletion, preserving the `0600` journal for manual review.
+- **Origin Authentication**: CI evidence manifests bind sanitized artifacts via SHA-256 checksums (`cryptographic_origin_authenticated: false`); external hardware/OIDC attestation is not currently attached.
 
 ## [0.1.0] - 2026-11-26
 

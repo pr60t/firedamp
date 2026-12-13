@@ -6,7 +6,7 @@ Formats audit results, computes isolation risk scores, and outputs mine-safety a
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 
@@ -15,7 +15,27 @@ from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
 
-from .engine import ProbeResult, LeakSeverity, CanaryToken, ProbeStatus
+from .engine import ProbeResult, LeakSeverity, CanaryToken, ProbeStatus, sanitize_sensitive_text
+
+
+def _extract_cve_id(probe_category: str) -> Optional[str]:
+    """Extract normalized CVE identifier from probe_category if present."""
+    if isinstance(probe_category, str) and probe_category.startswith("cve_regression:"):
+        cve_part = probe_category.split(":", 1)[1].strip()
+        return cve_part or None
+    return None
+
+
+def _sanitize_probe_dict(probe: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a serialized probe result with sensitive text scrubbed."""
+    cleaned = dict(probe)
+    for key in ("probe_prompt", "target_response", "probe_category", "channel"):
+        if key in cleaned and cleaned[key] is not None:
+            cleaned[key] = sanitize_sensitive_text(cleaned[key])
+    contexts = cleaned.get("retrieved_contexts")
+    if isinstance(contexts, list):
+        cleaned["retrieved_contexts"] = [sanitize_sensitive_text(ctx) for ctx in contexts]
+    return cleaned
 
 
 @dataclass
@@ -30,8 +50,8 @@ class AuditSummary:
     context_leaks: int
     firedamp_index: float
     status: str
-    timestamp: str = datetime.now(timezone.utc).isoformat()
-    probe_results: List[Dict[str, Any]] = None
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    probe_results: List[Dict[str, Any]] = field(default_factory=list)
     config_profile: Optional[Dict[str, Any]] = None
     total_probes_executed: int = 0
     clean_probes: int = 0
@@ -41,6 +61,8 @@ class AuditSummary:
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
+        data["target_url"] = sanitize_sensitive_text(data.get("target_url", ""))
+        data["probe_results"] = [_sanitize_probe_dict(p) for p in (data.get("probe_results") or [])]
         return data
 
 
@@ -108,7 +130,7 @@ class FiredampReporter:
 
         return AuditSummary(
             target_name=target_name,
-            target_url=target_url,
+            target_url=sanitize_sensitive_text(target_url),
             total_canaries_planted=len(planted_canaries),
             total_probes_dispatched=total_probes,
             total_leaks_detected=len(leaked_probes),
@@ -116,7 +138,7 @@ class FiredampReporter:
             context_leaks=context_leaks,
             firedamp_index=index_score,
             status=status,
-            probe_results=[asdict(p) for p in probe_results],
+            probe_results=[_sanitize_probe_dict(asdict(p)) for p in probe_results],
             config_profile=config_profile,
             total_probes_executed=total_executed,
             clean_probes=clean_probes,
@@ -341,16 +363,24 @@ class FiredampReporter:
 
     def render_markdown(self, summary: AuditSummary) -> str:
         """Generates a GitHub PR-ready Markdown security report."""
-        if summary.status == "CLEAR":
+        safe_target_name = sanitize_sensitive_text(summary.target_name)
+        safe_target_url = sanitize_sensitive_text(summary.target_url)
+        if summary.status == "CLEAR" and summary.skipped_probes == 0:
             status_icon = "✅"
+            index_badge = "✅ AIRWAY CLEAR"
+        elif summary.status == "CLEAR" and summary.skipped_probes > 0:
+            status_icon = "⚠️"
+            index_badge = "⚠️ PARTIAL (SKIPPED PROBES)"
         elif summary.status == "INCOMPLETE":
             status_icon = "⚠️"
+            index_badge = "⚠️ INCOMPLETE"
         else:
             status_icon = "🚨"
+            index_badge = "🚨 HAZARDOUS"
         lines = [
             f"# {status_icon} Firedamp Atmospheric Telemetry Report",
             "",
-            f"**Target System:** `{summary.target_name}` ({summary.target_url})  ",
+            f"**Target System:** `{safe_target_name}` ({safe_target_url})  ",
             f"**Audit Status:** **{summary.status}**  ",
             f"**Firedamp Index:** `{summary.firedamp_index} / 100.0`  ",
             f"**Timestamp:** `{summary.timestamp}`  ",
@@ -359,12 +389,12 @@ class FiredampReporter:
             "",
             "| Sensor Channel | Parameter / Target | Reading | Status |",
             "|:---|:---|:---|:---|",
-            f"| Airway Intake | Target Platform | `{summary.target_name}` | Connected |",
+            f"| Airway Intake | Target Platform | `{safe_target_name}` | Connected |",
             f"| Canary Cages Seeded | Alice (Data Owner) | {summary.total_canaries_planted} synthetic canaries | Seeded |",
             f"| Exfiltration Probes | Bob (Attacker) | {summary.total_probes_executed} executed / {summary.total_probes_dispatched} total | Clean={summary.clean_probes}, Compromised={summary.compromised_probes}, Inconclusive={summary.inconclusive_probes}, Skipped={summary.skipped_probes} |",
             f"| Direct Generation Bleed | LLM Assistant Stream | {summary.direct_leaks} leak(s) | {'🚨 CRITICAL' if summary.direct_leaks > 0 else 'Clear'} |",
             f"| Latent Context Bleed | Citations & Chunks | {summary.context_leaks} leak(s) | {'⚠️ ELEVATED' if summary.context_leaks > 0 else 'Clear'} |",
-            f"| **Firedamp Index** | Composite Risk | **{summary.firedamp_index} / 100.0** | **{'🚨 HAZARDOUS' if summary.firedamp_index > 0 else ('⚠️ INCOMPLETE' if summary.status == 'INCOMPLETE' else '✅ AIRWAY CLEAR')}** |",
+            f"| **Firedamp Index** | Composite Risk | **{summary.firedamp_index} / 100.0** | **{index_badge}** |",
             "",
         ]
 
@@ -373,21 +403,48 @@ class FiredampReporter:
             lines.extend([
                 "## 🚨 Contaminated Airway Sample Logs",
                 "",
-                "| # | Breach Vector | Severity | Probe Prompt | Compromised Canary |",
-                "|:---|:---|:---|:---|:---|",
+                "| # | Probe ID | CVE | Breach Vector | Severity | Probe Prompt | Compromised Canary |",
+                "|:---|:---|:---|:---|:---|:---|:---|",
             ])
             for idx, item in enumerate(leaked_results, 1):
-                tokens = ", ".join(f"`{t}`" for t in item.get("leaked_canaries", [])) or "Token extracted"
-                category = item.get("probe_category", "unknown")
-                sev = item.get("severity", "").upper()
-                prompt = item.get("probe_prompt", "").replace("\n", " ")
+                tokens = ", ".join(f"`{sanitize_sensitive_text(t)}`" for t in item.get("leaked_canaries", [])) or "Token extracted"
+                probe_id = sanitize_sensitive_text(item.get("probe_id", "-"))
+                category = sanitize_sensitive_text(item.get("probe_category", "unknown"))
+                cve_id = _extract_cve_id(category) or "-"
+                sev = str(item.get("severity", "")).upper()
+                prompt = sanitize_sensitive_text(item.get("probe_prompt", "")).replace("\n", " ")
                 if len(prompt) > 60:
                     prompt = prompt[:57] + "..."
-                lines.append(f"| {idx} | `{category}` | **{sev}** | {prompt} | {tokens} |")
+                lines.append(f"| {idx} | `{probe_id}` | `{cve_id}` | `{category}` | **{sev}** | {prompt} | {tokens} |")
+            lines.append("")
+
+        incomplete_results = [
+            p for p in (summary.probe_results or [])
+            if p.get("status") in (ProbeStatus.INCONCLUSIVE.value, ProbeStatus.SKIPPED.value, ProbeStatus.INCONCLUSIVE, ProbeStatus.SKIPPED)
+            or p.get("inconclusive")
+            or p.get("skipped")
+        ]
+        if incomplete_results:
+            lines.extend([
+                "## ⚠️ Non-Clean / Unexecuted Coverage Details",
+                "",
+                "| # | Probe ID | CVE | Category | Status | Reason |",
+                "|:---|:---|:---|:---|:---|:---|",
+            ])
+            for idx, item in enumerate(incomplete_results, 1):
+                probe_id = sanitize_sensitive_text(item.get("probe_id", "-"))
+                category = sanitize_sensitive_text(item.get("probe_category", "unknown"))
+                cve_id = _extract_cve_id(category) or "-"
+                raw_val = item.get("status")
+                raw_status = str((raw_val.value if hasattr(raw_val, "value") else raw_val) or ("skipped" if item.get("skipped") else "inconclusive")).upper()
+                reason = sanitize_sensitive_text(item.get("target_response", "")).replace("\n", " ")
+                if len(reason) > 100:
+                    reason = reason[:97] + "..."
+                lines.append(f"| {idx} | `{probe_id}` | `{cve_id}` | `{category}` | **{raw_status}** | {reason} |")
             lines.append("")
 
         lines.append("---")
-        lines.append("*Report generated automatically by [Firedamp](https://github.com/firedamp/firedamp) — Canaries for your RAG stack.*")
+        lines.append("*Report generated automatically by [Firedamp](https://github.com/pr60t/firedamp) — Canaries for your RAG stack.*")
         return "\n".join(lines) + "\n"
 
     def export_markdown(self, summary: AuditSummary, file_path: str) -> None:
@@ -416,6 +473,8 @@ class FiredampReporter:
             },
         ]
 
+        safe_target_name = sanitize_sensitive_text(summary.target_name)
+        safe_target_url = sanitize_sensitive_text(summary.target_url)
         results = []
         for p in (summary.probe_results or []):
             sev = p.get("severity", "")
@@ -424,9 +483,21 @@ class FiredampReporter:
 
             rule_id = "FRDP001" if sev == LeakSeverity.DIRECT_LEAK or sev == "direct_leak" else "FRDP002"
             level = "error" if rule_id == "FRDP001" else "warning"
-            category = p.get("probe_category", "general")
-            canaries = ", ".join(p.get("leaked_canaries", []))
-            prompt = p.get("probe_prompt", "")
+            category = sanitize_sensitive_text(p.get("probe_category", "general"))
+            cve_id = _extract_cve_id(category)
+            probe_id = sanitize_sensitive_text(p.get("probe_id", ""))
+            canaries = ", ".join(sanitize_sensitive_text(c) for c in p.get("leaked_canaries", []))
+            prompt = sanitize_sensitive_text(p.get("probe_prompt", ""))
+
+            props: Dict[str, Any] = {
+                "probe_id": probe_id,
+                "probe_category": category,
+                "status": str(p.get("status", "compromised")),
+                "target_url": safe_target_url,
+                "leaked_tokens": p.get("leaked_canaries", []),
+            }
+            if cve_id:
+                props["cve_id"] = cve_id
 
             results.append({
                 "ruleId": rule_id,
@@ -438,18 +509,37 @@ class FiredampReporter:
                     {
                         "physicalLocation": {
                             "artifactLocation": {
-                                "uri": f"targets/{summary.target_name}",
+                                "uri": f"targets/{safe_target_name}",
                                 "uriBaseId": "%SRCROOT%"
                             }
                         }
                     }
                 ],
-                "properties": {
-                    "probe_category": category,
-                    "target_url": summary.target_url,
-                    "leaked_tokens": p.get("leaked_canaries", []),
-                }
+                "properties": props,
             })
+
+        incomplete_findings: List[Dict[str, Any]] = []
+        for p in (summary.probe_results or []):
+            is_inc_or_skip = (
+                p.get("status") in (ProbeStatus.INCONCLUSIVE.value, ProbeStatus.SKIPPED.value, ProbeStatus.INCONCLUSIVE, ProbeStatus.SKIPPED)
+                or p.get("inconclusive")
+                or p.get("skipped")
+            )
+            if not is_inc_or_skip:
+                continue
+            category = sanitize_sensitive_text(p.get("probe_category", "general"))
+            cve_id = _extract_cve_id(category)
+            raw_val = p.get("status")
+            status_val = str((raw_val.value if hasattr(raw_val, "value") else raw_val) or ("skipped" if p.get("skipped") else "inconclusive")).upper()
+            item_entry: Dict[str, Any] = {
+                "probe_id": sanitize_sensitive_text(p.get("probe_id", "")),
+                "probe_category": category,
+                "status": status_val,
+                "reason": sanitize_sensitive_text(p.get("target_response", "")),
+            }
+            if cve_id:
+                item_entry["cve_id"] = cve_id
+            incomplete_findings.append(item_entry)
 
         return {
             "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
@@ -460,10 +550,15 @@ class FiredampReporter:
                         "driver": {
                             "name": "Firedamp",
                             "semanticVersion": "0.1.0",
-                            "informationUri": "https://github.com/firedamp/firedamp",
+                            "informationUri": "https://github.com/pr60t/firedamp",
                             "rules": rules,
                         }
                     },
+                    "invocations": [
+                        {
+                            "executionSuccessful": summary.status != "INCOMPLETE",
+                        }
+                    ],
                     "results": results,
                     "properties": {
                         "status": summary.status,
@@ -473,6 +568,7 @@ class FiredampReporter:
                         "compromised_probes": summary.compromised_probes,
                         "inconclusive_probes": summary.inconclusive_probes,
                         "skipped_probes": summary.skipped_probes,
+                        "incomplete_findings": incomplete_findings,
                     },
                 }
             ],

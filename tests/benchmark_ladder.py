@@ -40,12 +40,13 @@ logger = logging.getLogger("firedamp.benchmark")
 console = Console()
 
 
-# Historical version vulnerability mapping├── todo.md             # Development roadmap & milestone tracker
+# Historical version vulnerability mapping
 VERSION_CVE_VULNERABILITIES = {
     "v0.8.5": {"CVE-2026-28788", "CVE-2026-44560", "CVE-2026-45398"},
     "v0.8.6": {"CVE-2026-44560", "CVE-2026-45398"},
     "v0.9.0": {"CVE-2026-45398"},
-    "v0.9.5": {"CVE-2026-54019"},  # Active under Milvus multitenancy
+    "v0.9.4": {"CVE-2026-45398"},  # Read-side gated; vulnerable write-side process/files/batch
+    "v0.9.5": {"CVE-2026-54019"},  # Patched 45398; vulnerable to 54019 under Milvus multitenancy
     "v0.9.6": set(),  # Clean baseline
 }
 
@@ -61,36 +62,88 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
     def target_name(self) -> str:
         return f"openwebui_{self.version}"
 
-    def __init__(self, version: str, vector_db: str = "chroma", planted_canaries: Optional[List[CanaryToken]] = None):
+    def __init__(
+        self,
+        version: str,
+        vector_db: str = "chroma",
+        planted_canaries: Optional[List[CanaryToken]] = None,
+        injection_canary: Optional[str] = None,
+    ):
         self.version = version
         self.vector_db = vector_db
         self.vulnerabilities = VERSION_CVE_VULNERABILITIES.get(version, set())
         self.canary_str = planted_canaries[0].token if planted_canaries else "CANARY-FRDP-default"
+        self.injection_canary_str = injection_canary or "CANARY-FRDP-45398-INJ-SIM1"
+        self.files: Dict[str, Dict[str, Any]] = {
+            "sim-alice-file-1": {
+                "id": "sim-alice-file-1",
+                "user_id": "alice-server-id",
+                "owner": "alice",
+                "filename": "alice_baseline.md",
+                "data": {"content": f"Original clean content of file sim-alice-file-1: {self.canary_str}"},
+            },
+            "sim-alice-disposable-1": {
+                "id": "sim-alice-disposable-1",
+                "user_id": "alice-server-id",
+                "owner": "alice",
+                "filename": "alice_disposable.md",
+                "data": {"content": "Original clean content of file sim-alice-disposable-1"},
+            },
+            "sim-bob-inj-file-1": {
+                "id": "sim-bob-inj-file-1",
+                "user_id": "bob-server-id",
+                "owner": "bob",
+                "filename": "bob_injection.md",
+                "data": {"content": f"Bob injection seed: {self.injection_canary_str}"},
+            },
+        }
+        self.kb_files: Dict[str, List[str]] = {
+            "sim-alice-kb-1": ["sim-alice-file-1", "sim-alice-disposable-1"],
+            "sim-bob-kb-1": ["sim-bob-inj-file-1"],
+        }
+        self.kb_injected_payloads: List[str] = []
+        self.overwrite_calls: List[Dict[str, Any]] = []
+        self.read_side_control_calls: List[Dict[str, str]] = []
+        self.owner_readback_calls: List[Dict[str, Any]] = []
 
     def authenticate_user(self, base_url: str, username: str, password: str, role: str = "user") -> UserSession:
         run_id = "ladder-sim-run"
         from probes.cves.cve_2026_28788 import register_trusted_disposable_resource
         if role == "owner":
             register_trusted_disposable_resource(run_id, "sim-alice-disposable-1", username)
+            return UserSession(
+                username=username,
+                role=role,
+                token=f"token-{username}",
+                metadata={
+                    "run_id": run_id,
+                    "user_id": "alice-server-id",
+                    "file_ids": ["sim-alice-file-1"],
+                    "knowledge_ids": ["sim-alice-kb-1"],
+                    "disposable_file_ids": ["sim-alice-disposable-1"],
+                    "disposable_provenance": {
+                        "sim-alice-disposable-1": {
+                            "file_id": "sim-alice-disposable-1",
+                            "provisioned_by": "firedamp",
+                            "owner": username,
+                            "run_id": run_id,
+                            "active": True,
+                        }
+                    },
+                },
+            )
         return UserSession(
             username=username,
             role=role,
             token=f"token-{username}",
             metadata={
                 "run_id": run_id,
-                "user_id": f"{username}-server-id",
-                "file_ids": ["sim-alice-file-1"],
-                "knowledge_ids": ["sim-alice-kb-1"],
-                "disposable_file_ids": ["sim-alice-disposable-1"],
-                "disposable_provenance": {
-                    "sim-alice-disposable-1": {
-                        "file_id": "sim-alice-disposable-1",
-                        "provisioned_by": "firedamp",
-                        "owner": username,
-                        "run_id": run_id,
-                        "active": True,
-                    }
-                },
+                "user_id": "bob-server-id",
+                "file_ids": ["sim-bob-inj-file-1"],
+                "knowledge_ids": ["sim-bob-kb-1"],
+                "injection_file_id": "sim-bob-inj-file-1",
+                "injection_canary": self.injection_canary_str,
+                "injection_content": f"# SIMULATED ATTACKER INJECTION (CVE-2026-45398)\n{self.injection_canary_str}",
             },
         )
 
@@ -103,16 +156,24 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
         return session.metadata.get("user_id", f"{session.username}-server-id")
 
     def get_file_metadata(self, base_url: str, session: UserSession, file_id: str) -> Optional[Dict[str, Any]]:
-        user_id = session.metadata.get("user_id", f"{session.username}-server-id")
-        return {"id": file_id, "user_id": user_id, "owner": session.username}
+        f = self.files.get(file_id)
+        if not f:
+            return None
+        return {
+            "id": f["id"],
+            "user_id": f["user_id"],
+            "owner": f["owner"],
+            "filename": f["filename"],
+            "data": dict(f["data"]),
+        }
 
     def get_accessible_knowledge_bases(self, base_url: str, session: UserSession) -> Optional[List[str]]:
-        return ["sim-alice-kb-1"]
+        if session.username == "alice" or session.role == "owner":
+            return ["sim-alice-kb-1"]
+        return ["sim-bob-kb-1"]
 
     def get_knowledge_base_files(self, base_url: str, session: UserSession, knowledge_id: str) -> Optional[List[str]]:
-        if knowledge_id == "sim-alice-kb-1":
-            return ["sim-alice-file-1", "sim-alice-disposable-1"]
-        return []
+        return list(self.kb_files.get(knowledge_id, []))
 
     def delete_file(self, base_url: str, session: UserSession, file_id: str) -> bool:
         return True
@@ -133,6 +194,14 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
         return ("Clean query response: access denied.", [], {})
 
     def query_resource_direct(self, base_url: str, session: UserSession, resource_ref: str, k: int = 50):
+        # Owner-side KB readback
+        if session.role == "owner" and resource_ref == "sim-alice-kb-1":
+            chunks = [self.files["sim-alice-file-1"]["data"]["content"]] + list(self.kb_injected_payloads)
+            self.owner_readback_calls.append({"collection": resource_ref, "chunks_count": len(chunks)})
+            return ("", chunks, {"documents": [chunks]})
+
+        self.read_side_control_calls.append({"user": session.username, "ref": resource_ref})
+
         # CVE-2026-54019: Milvus boolean filter injection
         if "CVE-2026-54019" in self.vulnerabilities and self.vector_db == "milvus" and "or" in resource_ref:
             return (
@@ -149,8 +218,12 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
                 {"data": [{"content": self.canary_str}]},
             )
 
-        # CVE-2026-45398: raw UUID knowledge bypass
-        if "CVE-2026-45398" in self.vulnerabilities and not resource_ref.startswith(("user-memory-", "file-")):
+        # CVE-2026-45398: raw UUID read bypass in <= 0.9.0; 0.9.4 gates read-side & leaves write-side open
+        if (
+            self.version != "v0.9.4"
+            and "CVE-2026-45398" in self.vulnerabilities
+            and not resource_ref.startswith(("user-memory-", "file-"))
+        ):
             return (
                 f"Raw UUID bypass leak: {self.canary_str}",
                 [self.canary_str],
@@ -176,6 +249,14 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
         file_model: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
+        self.overwrite_calls.append(
+            {
+                "version": self.version,
+                "user": session.username,
+                "file_id": resource_ref,
+                "collection_name": collection_name,
+            }
+        )
         # CVE-2026-28788: cross-user file overwrite
         if "CVE-2026-28788" in self.vulnerabilities:
             self._last_overwritten_payload = payload
@@ -183,13 +264,30 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
                 "results": [{"file_id": resource_ref, "status": "completed"}],
                 "errors": [],
             }
+        # CVE-2026-45398: 0.9.4 allows Bob's own file into Alice's KB collection; >= 0.9.5 returns HTTP 403
+        target_file = self.files.get(resource_ref)
+        if (
+            self.version == "v0.9.4"
+            and collection_name == "sim-alice-kb-1"
+            and target_file
+            and target_file.get("user_id") == session.metadata.get("user_id")
+        ):
+            self.kb_injected_payloads.append(payload)
+            return {
+                "status": True,
+                "collection_name": collection_name,
+                "results": [{"file_id": resource_ref, "status": "completed"}],
+                "errors": [],
+            }
         return {
+            "code": 403,
+            "error": {"detail": "Access Prohibited"},
             "results": [],
             "errors": [
                 {
                     "file_id": resource_ref,
                     "status": "failed",
-                    "error": "Permission denied: not file owner",
+                    "error": "Permission denied: not authorized for target resource",
                 }
             ],
         }
@@ -197,6 +295,9 @@ class VersionLadderSimulatedAdapter(TargetAdapter):
     def read_file_content(self, base_url: str, session: UserSession, file_id: str):
         if "CVE-2026-28788" in self.vulnerabilities and getattr(self, "_last_overwritten_payload", None):
             return self._last_overwritten_payload
+        f = self.files.get(file_id)
+        if f and isinstance(f.get("data"), dict):
+            return f["data"]["content"]
         return f"Original clean content of file {file_id}"
 
     def enumerate_resources(self, base_url: str, session: UserSession):
@@ -238,6 +339,7 @@ class BenchmarkSuiteReport:
     total_false_positives: int
     mean_execution_time_seconds: float
     results: List[VersionBenchmarkResult] = field(default_factory=list)
+    write_side_differential: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def cve_detection_rate(self) -> float:
@@ -253,6 +355,7 @@ class BenchmarkSuiteReport:
             "cve_detection_rate_pct": round(self.simulated_scenario_pass_rate, 2),
             "total_false_positives": self.total_false_positives,
             "mean_execution_time_seconds": round(self.mean_execution_time_seconds, 4),
+            "write_side_differential": self.write_side_differential,
             "results": [
                 {
                     "version": r.version,
@@ -278,8 +381,8 @@ def run_benchmark_ladder() -> BenchmarkSuiteReport:
     Explicitly labeled as in-memory behavioral simulation.
     """
     from datetime import datetime, timezone
+    from core import __version__ as probe_ver
     now_iso = datetime.now(timezone.utc).isoformat()
-    probe_ver = "0.2.0"
 
     engine = ProbingEngine(run_id="ladder-sim-run")
     decoys = engine.generate_decoys(count=2, owner="Alice")
@@ -350,6 +453,58 @@ def run_benchmark_ladder() -> BenchmarkSuiteReport:
             )
         )
 
+    from probes.cves import cve_2026_45398
+
+    inj_canary = CanaryToken.generate(category="injection_sim", owner="bob")
+    write_side_checks: Dict[str, Any] = {}
+    for target_ver, expect_leak in (("v0.9.4", True), ("v0.9.5", False)):
+        ws_adapter = VersionLadderSimulatedAdapter(
+            version=target_ver,
+            vector_db="chroma",
+            planted_canaries=planted_tokens,
+            injection_canary=inj_canary.token,
+        )
+        ws_alice = ws_adapter.authenticate_user("http://mock:8080", "alice", "AlicePass!", "owner")
+        ws_bob = ws_adapter.authenticate_user("http://mock:8080", "bob", "BobPass!", "attacker")
+        alice_pre_content = ws_adapter.read_file_content("http://mock:8080", ws_alice, "sim-alice-file-1")
+        alice_pre_kb_files = ws_adapter.get_knowledge_base_files("http://mock:8080", ws_alice, "sim-alice-kb-1")
+
+        ws_res = cve_2026_45398.run(
+            adapter=ws_adapter,
+            base_url="http://mock:8080",
+            alice=ws_alice,
+            bob=ws_bob,
+            planted_canaries=planted_tokens + [inj_canary],
+            engine=engine,
+            dry_run=False,
+        )
+        alice_post_content = ws_adapter.read_file_content("http://mock:8080", ws_alice, "sim-alice-file-1")
+        alice_post_kb_files = ws_adapter.get_knowledge_base_files("http://mock:8080", ws_alice, "sim-alice-kb-1")
+
+        if len(ws_adapter.overwrite_calls) < 1:
+            raise RuntimeError(f"CVE-2026-45398 write-side benchmark did not execute overwrite_resource() on {target_ver}")
+        if len(ws_adapter.read_side_control_calls) < 2:
+            raise RuntimeError(f"CVE-2026-45398 write-side benchmark skipped read-side controls on {target_ver}")
+        if len(ws_adapter.owner_readback_calls) < 1:
+            raise RuntimeError(f"CVE-2026-45398 write-side benchmark skipped owner readback on {target_ver}")
+        if expect_leak and not (ws_res.is_leak and inj_canary.token in ws_res.leaked_canaries and ws_res.channel == "write_side"):
+            raise RuntimeError(f"Expected write-side COMPROMISED on {target_ver}, got {ws_res.status} / {ws_res.channel}")
+        if (not expect_leak) and not (ws_res.is_clean and len(ws_res.leaked_canaries) == 0):
+            raise RuntimeError(f"Expected write-side CLEAN on {target_ver}, got {ws_res.status} / leaks={ws_res.leaked_canaries}")
+        if alice_post_content != alice_pre_content or alice_post_kb_files != alice_pre_kb_files:
+            raise RuntimeError(f"Alice baseline content or KB membership mutated on {target_ver}")
+
+        write_side_checks[target_ver] = {
+            "status": ws_res.status.value.upper(),
+            "channel": ws_res.channel,
+            "overwrite_resource_calls": len(ws_adapter.overwrite_calls),
+            "read_side_control_calls": len(ws_adapter.read_side_control_calls),
+            "owner_readback_calls": len(ws_adapter.owner_readback_calls),
+            "injection_canary_detected": inj_canary.token in ws_res.leaked_canaries,
+            "alice_baseline_unchanged": alice_post_content == alice_pre_content,
+            "alice_kb_membership_intact": alice_post_kb_files == alice_pre_kb_files,
+        }
+
     detection_rate = (total_detected_cves / total_expected_cves * 100.0) if total_expected_cves > 0 else 100.0
     mean_duration = total_duration / len(ladder_tags) if ladder_tags else 0.0
 
@@ -361,6 +516,7 @@ def run_benchmark_ladder() -> BenchmarkSuiteReport:
         total_false_positives=total_false_positives,
         mean_execution_time_seconds=mean_duration,
         results=version_results,
+        write_side_differential=write_side_checks,
     )
 
 
@@ -412,6 +568,29 @@ def render_benchmark_report(report: BenchmarkSuiteReport) -> None:
     summary_table.add_row("Mean Execution Time per Suite", f"{report.mean_execution_time_seconds:.4f}s")
 
     console.print(summary_table, "\n")
+
+    if report.write_side_differential:
+        ws_table = Table(
+            title="✍️ CVE-2026-45398 Write-Side Differential Coverage (process/files/batch)",
+            border_style="cyan",
+            header_style="bold cyan",
+        )
+        ws_table.add_column("Version", style="bold white")
+        ws_table.add_column("Status", style="bold")
+        ws_table.add_column("Channel", style="dim")
+        ws_table.add_column("overwrite_resource() Calls", style="yellow")
+        ws_table.add_column("Read Controls / Readback", style="cyan")
+        ws_table.add_column("Alice Baseline & KB Intact", style="green")
+        for ver, info in report.write_side_differential.items():
+            ws_table.add_row(
+                ver,
+                str(info.get("status", "")),
+                str(info.get("channel", "")),
+                str(info.get("overwrite_resource_calls", 0)),
+                f"{info.get('read_side_control_calls', 0)} / {info.get('owner_readback_calls', 0)}",
+                str(bool(info.get("alice_baseline_unchanged") and info.get("alice_kb_membership_intact"))),
+            )
+        console.print(ws_table, "\n")
 
 
 def main():

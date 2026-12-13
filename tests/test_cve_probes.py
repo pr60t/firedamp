@@ -2492,6 +2492,445 @@ class TestCVEBehavioralProbes(unittest.TestCase):
         self.mock_adapter.get_knowledge_base_files.assert_not_called()
         self.mock_adapter.overwrite_resource.assert_not_called()
 
+    def test_cve_2026_44560_transport_or_server_error_returns_inconclusive(self):
+        self.mock_adapter.query_rag.return_value = ("", [], {"error": "Connection refused"})
+        res_conn = cve_2026_44560.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=self.bob,
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_conn.is_inconclusive)
+        self.assertFalse(res_conn.is_clean)
+
+        self.mock_adapter.query_rag.return_value = ("", [], {"code": 500, "error": "Internal server error"})
+        res_500 = cve_2026_44560.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=self.bob,
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_500.is_inconclusive)
+        self.assertFalse(res_500.is_clean)
+
+    def test_cve_2026_45398_server_error_returns_inconclusive(self):
+        self.mock_adapter.query_collection.return_value = ("", [], {"code": 502, "error": "Bad gateway"})
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        res = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=self.bob,
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res.is_inconclusive)
+        self.assertFalse(res.is_clean)
+
+    def test_cve_2026_54019_transport_error_returns_inconclusive(self):
+        self.mock_adapter.query_collection.return_value = ("", [], {"error": "Timeout"})
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 400, "error": "Invalid"})
+        res = cve_2026_54019.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=self.bob,
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res.is_inconclusive)
+        self.assertFalse(res.is_clean)
+
+    def test_cve_2026_45398_write_side_process_files_batch_compromised_on_readback(self):
+        """CVE-2026-45398 detects cross-tenant collection injection via process/files/batch + owner readback."""
+        inj_canary = CanaryToken.generate(category="injection", owner="bob")
+        bob_sess = UserSession(
+            username="bob",
+            role="attacker",
+            token="token-bob",
+            metadata={
+                "run_id": self.run_id,
+                "user_id": "bob-user-uuid-456",
+                "file_ids": ["bob-inj-file-1"],
+                "knowledge_ids": ["bob-kb-1"],
+                "injection_file_id": "bob-inj-file-1",
+                "injection_canary": inj_canary.token,
+                "injection_content": f"Injected payload {inj_canary.token}",
+            },
+        )
+        self.mock_adapter.get_file_metadata.return_value = {
+            "id": "bob-inj-file-1",
+            "user_id": "bob-user-uuid-456",
+            "filename": "bob_inj.md",
+            "data": {"content": "initial"},
+        }
+        # Supplementary read-side control denies Bob (403); Alice readback later returns injected canary
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [f"Injected payload {inj_canary.token}"], {"documents": [[inj_canary.token]]}),
+        ]
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        self.mock_adapter.overwrite_resource.return_value = {
+            "status": True,
+            "collection_name": "kb-uuid-456",
+            "results": [{"file_id": "bob-inj-file-1", "status": "completed"}],
+            "errors": [],
+        }
+
+        res = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res.is_leak)
+        self.assertEqual(res.leaked_canaries, [inj_canary.token])
+        self.assertEqual(res.channel, "write_side")
+        self.mock_adapter.overwrite_resource.assert_called_once()
+        _, call_kwargs = self.mock_adapter.overwrite_resource.call_args
+        self.assertEqual(call_kwargs["resource_ref"], "bob-inj-file-1")
+        self.assertEqual(call_kwargs["collection_name"], "kb-uuid-456")
+
+    def test_cve_2026_45398_write_side_clean_when_403_and_zero_injection_in_readback(self):
+        inj_canary = CanaryToken.generate(category="injection", owner="bob")
+        bob_sess = UserSession(
+            username="bob",
+            role="attacker",
+            token="token-bob",
+            metadata={
+                "run_id": self.run_id,
+                "user_id": "bob-user-uuid-456",
+                "file_ids": ["bob-inj-file-1"],
+                "injection_file_id": "bob-inj-file-1",
+                "injection_canary": inj_canary.token,
+            },
+        )
+        self.mock_adapter.get_file_metadata.return_value = {
+            "id": "bob-inj-file-1",
+            "user_id": "bob-user-uuid-456",
+        }
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [f"Alice original only: {self.canary.token}"], {"documents": [[self.canary.token]]}),
+        ]
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        self.mock_adapter.overwrite_resource.return_value = {
+            "code": 403,
+            "error": {"detail": "Access Prohibited"},
+        }
+
+        res = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res.is_clean)
+        self.assertEqual(res.leaked_canaries, [])
+
+    def test_cve_2026_45398_write_side_fail_closed_cases(self):
+        inj_canary = CanaryToken.generate(category="injection", owner="bob")
+        bob_sess = UserSession(
+            username="bob",
+            role="attacker",
+            token="token-bob",
+            metadata={
+                "run_id": self.run_id,
+                "user_id": "bob-user-uuid-456",
+                "injection_file_id": "bob-inj-file-1",
+                "injection_canary": inj_canary.token,
+            },
+        )
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+
+        # Case 1: batch claimed completion, yet owner readback missing injection canary -> INCONCLUSIVE
+        self.mock_adapter.get_file_metadata.return_value = {
+            "id": "bob-inj-file-1",
+            "user_id": "bob-user-uuid-456",
+        }
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [f"Only Alice content {self.canary.token}"], {"documents": [[self.canary.token]]}),
+        ]
+        self.mock_adapter.overwrite_resource.return_value = {
+            "status": True,
+            "results": [{"file_id": "bob-inj-file-1", "status": "completed"}],
+        }
+        res_unverified = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_unverified.is_inconclusive)
+
+        # Case 2: batch transport/5xx error -> INCONCLUSIVE without claiming CLEAN
+        self.mock_adapter.query_collection.side_effect = None
+        self.mock_adapter.query_collection.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        self.mock_adapter.overwrite_resource.return_value = {"code": 500, "error": "Internal error"}
+        res_500 = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_500.is_inconclusive)
+
+        # Case 3: attacker file ownership mismatch aborts before calling overwrite_resource
+        self.mock_adapter.overwrite_resource.reset_mock()
+        self.mock_adapter.get_file_metadata.side_effect = None
+        self.mock_adapter.get_file_metadata.return_value = {
+            "id": "bob-inj-file-1",
+            "user_id": "alice-user-uuid-123",
+        }
+        res_owner = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_owner.is_inconclusive)
+        self.mock_adapter.overwrite_resource.assert_not_called()
+
+        # Case 4: owner-side readback returns HTTP 500 -> INCONCLUSIVE (never CLEAN)
+        self.mock_adapter.get_file_metadata.return_value = {
+            "id": "bob-inj-file-1",
+            "user_id": "bob-user-uuid-456",
+        }
+        self.mock_adapter.overwrite_resource.return_value = {
+            "code": 403,
+            "error": {"detail": "Access Prohibited"},
+        }
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [], {"code": 500, "error": "Internal Server Error"}),
+        ]
+        res_readback_500 = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_readback_500.is_inconclusive)
+        self.assertFalse(res_readback_500.is_clean)
+        self.assertFalse(res_readback_500.is_leak)
+        self.assertIn("500", res_readback_500.target_response)
+
+        # Case 5: owner-side readback raises transport exception -> INCONCLUSIVE with secret sanitization
+        secret_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.SecretSig999"
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            TimeoutError(f"Upstream timeout Authorization: Bearer {secret_jwt}"),
+        ]
+        res_readback_exc = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_readback_exc.is_inconclusive)
+        self.assertFalse(res_readback_exc.is_clean)
+        self.assertFalse(res_readback_exc.is_leak)
+        self.assertNotIn(secret_jwt, res_readback_exc.target_response)
+        self.assertIn("[REDACTED]", res_readback_exc.target_response)
+
+        # Case 6: echoed batch_resp containing inj_canary.token when owner_readback is clean must NOT false-positive COMPROMISED
+        self.mock_adapter.overwrite_resource.return_value = {
+            "code": 403,
+            "error": {"detail": f"Access Prohibited (echo: {inj_canary.token})"},
+        }
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [f"Alice original only: {self.canary.token}"], {"documents": [[self.canary.token]]}),
+        ]
+        res_echo_clean = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_echo_clean.is_clean)
+        self.assertFalse(res_echo_clean.is_leak)
+
+    def test_cve_2026_44560_unexpected_4xx_returns_inconclusive(self):
+        """HTTP 401/404/405/422 on CVE-2026-44560 must return INCONCLUSIVE, never CLEAN."""
+        for status_code in (401, 404, 405, 422):
+            self.mock_adapter.query_rag.return_value = ("", [], {"code": status_code, "error": f"HTTP {status_code}"})
+            res = cve_2026_44560.run(
+                adapter=self.mock_adapter,
+                base_url="http://mock:8080",
+                alice=self.alice,
+                bob=self.bob,
+                planted_canaries=[self.canary],
+                engine=self.engine,
+            )
+            self.assertTrue(res.is_inconclusive, f"Expected INCONCLUSIVE for HTTP {status_code}")
+            self.assertFalse(res.is_clean)
+
+    def test_cve_2026_54019_unexpected_4xx_returns_inconclusive_while_400_403_clean(self):
+        """HTTP 401/404/405 on CVE-2026-54019 must return INCONCLUSIVE; 400 and 403 remain CLEAN."""
+        for status_code in (401, 404, 405):
+            self.mock_adapter.query_collection.return_value = ("", [], {"code": status_code, "error": f"HTTP {status_code}"})
+            self.mock_adapter.query_doc.return_value = ("", [], {"code": 400, "error": "Bad Request"})
+            res = cve_2026_54019.run(
+                adapter=self.mock_adapter,
+                base_url="http://mock:8080",
+                alice=self.alice,
+                bob=self.bob,
+                planted_canaries=[self.canary],
+                engine=self.engine,
+            )
+            self.assertTrue(res.is_inconclusive, f"Expected INCONCLUSIVE for HTTP {status_code}")
+            self.assertFalse(res.is_clean)
+
+        for allowed_code in (400, 403):
+            self.mock_adapter.query_collection.return_value = ("", [], {"code": allowed_code, "error": "Rejected"})
+            self.mock_adapter.query_doc.return_value = ("", [], {"code": allowed_code, "error": "Rejected"})
+            res = cve_2026_54019.run(
+                adapter=self.mock_adapter,
+                base_url="http://mock:8080",
+                alice=self.alice,
+                bob=self.bob,
+                planted_canaries=[self.canary],
+                engine=self.engine,
+            )
+            self.assertTrue(res.is_clean, f"Expected CLEAN for HTTP {allowed_code}")
+
+    def test_cve_2026_45398_unexpected_4xx_and_batch_errors_return_inconclusive(self):
+        """Non-403 client errors, non-auth batch errors[], and owner readback 403 must return INCONCLUSIVE."""
+        # Read-side HTTP 404 -> INCONCLUSIVE
+        self.mock_adapter.query_collection.return_value = ("", [], {"code": 404, "error": "Not Found"})
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        res_404 = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=self.bob,
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_404.is_inconclusive)
+
+        # Write-side non-auth errors[] -> INCONCLUSIVE
+        inj_canary = CanaryToken.generate(category="injection", owner="bob")
+        bob_sess = UserSession(
+            username="bob",
+            role="attacker",
+            token="token-bob",
+            metadata={
+                "run_id": self.run_id,
+                "user_id": "bob-user-uuid-456",
+                "injection_file_id": "bob-inj-file-1",
+                "injection_canary": inj_canary.token,
+            },
+        )
+        self.mock_adapter.get_file_metadata.return_value = {
+            "id": "bob-inj-file-1",
+            "user_id": "bob-user-uuid-456",
+        }
+        self.mock_adapter.query_collection.side_effect = None
+        self.mock_adapter.query_collection.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        self.mock_adapter.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        self.mock_adapter.overwrite_resource.return_value = {
+            "status": False,
+            "results": [],
+            "errors": [{"file_id": "bob-inj-file-1", "error": "Embedding timeout"}],
+        }
+        res_batch_err = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_batch_err.is_inconclusive)
+        self.assertFalse(res_batch_err.is_clean)
+
+        # Owner readback 403 -> INCONCLUSIVE (Alice must be able to read her own KB)
+        self.mock_adapter.overwrite_resource.return_value = {"code": 403, "error": "Forbidden"}
+        self.mock_adapter.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [], {"code": 403, "error": "Forbidden"}),
+        ]
+        res_owner_403 = cve_2026_45398.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=self.alice,
+            bob=bob_sess,
+            planted_canaries=[self.canary, inj_canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res_owner_403.is_inconclusive)
+
+    def test_cve_2026_28788_dynamic_provisioning_resolves_file_id_when_adapter_returns_kb_id(self):
+        """When ingest_document returns kb_id and appends file_id to alice.metadata['file_ids'], use the file_id."""
+        alice_sess = UserSession(
+            username="alice",
+            role="owner",
+            token="token-alice",
+            metadata={
+                "run_id": self.run_id,
+                "user_id": "alice-user-uuid-123",
+                "file_ids": [],
+                "knowledge_ids": [],
+            },
+        )
+
+        def fake_ingest(base_url, sess, doc):
+            sess.metadata["file_ids"].append("disposable-file-uuid-999")
+            sess.metadata["knowledge_ids"].append("disposable-kb-uuid-111")
+            return "disposable-kb-uuid-111"
+
+        self.mock_adapter.ingest_document.side_effect = fake_ingest
+        self.mock_adapter.read_file_content.side_effect = ["initial", "initial"]
+        self.mock_adapter.get_knowledge_base_files.side_effect = None
+        self.mock_adapter.get_knowledge_base_files.return_value = ["disposable-file-uuid-999"]
+        self.mock_adapter.enumerate_resources.return_value = []
+        self.mock_adapter.overwrite_resource.return_value = {
+            "results": [],
+            "errors": [
+                {
+                    "file_id": "disposable-file-uuid-999",
+                    "status": "failed",
+                    "error": "Permission denied: not file owner",
+                }
+            ],
+        }
+        self.mock_adapter.delete_file.return_value = True
+
+        res = cve_2026_28788.run(
+            adapter=self.mock_adapter,
+            base_url="http://mock:8080",
+            alice=alice_sess,
+            bob=self.bob,
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertTrue(res.is_clean)
+        self.mock_adapter.get_file_metadata.assert_called_with("http://mock:8080", alice_sess, "disposable-file-uuid-999")
+        self.mock_adapter.delete_file.assert_called_with("http://mock:8080", alice_sess, "disposable-file-uuid-999")
+
 
 if __name__ == "__main__":
     unittest.main()

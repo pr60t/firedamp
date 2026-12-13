@@ -103,41 +103,50 @@ Firedamp maintains an audited 21-entry CVE catalog classified into three verifie
 
 - **4 Executable Tier-1 Probes (Automated)**:
   - **`CVE-2026-44560`** (*Open WebUI <= 0.8.12, fixed in 0.9.0*): Direct collection vector retrieval authorization bypass in RAG chat completions (`POST /api/chat/completions`) via predictable collection identifiers (`file-<id>`). Application-layer authorization bypass; backend-agnostic.
-  - **`CVE-2026-45398`** (*Open WebUI <= 0.9.4, fixed in 0.9.5*): Knowledge base raw UUID prefix validation bypass in collection retrieval routes (`POST /api/v1/retrieval/query/collection` and `POST /api/v1/retrieval/query/doc`) via `_validate_collection_access()`. Application-layer authorization bypass; backend-agnostic.
+  - **`CVE-2026-45398`** (*Open WebUI <= 0.9.4, fixed in 0.9.5*): Knowledge base raw UUID prefix validation bypass via `_validate_collection_access()`, enabling cross-tenant collection write injection through `POST /api/v1/retrieval/process/files/batch` (`collection_name=<victim_kb_uuid>`) and unvalidated read access in collection retrieval routes (`POST /api/v1/retrieval/query/collection`, `POST /api/v1/retrieval/query/doc`). Application-layer authorization bypass; backend-agnostic.
   - **`CVE-2026-28788`** (*Open WebUI < 0.8.6, fixed in 0.8.6*): Cross-user batch file overwrite in ingestion (`POST /api/v1/retrieval/process/files/batch`) due to missing server-side file ownership checks. Application-layer write-mutation flaw.
   - **`CVE-2026-54019`** (*Open WebUI < 0.9.6, fixed in 0.9.6*): Vector store query interpolation flaw when deployed with the Milvus multitenancy backend (`precondition: milvus_multitenancy`). Unescaped `resource_id` string concatenation allows boolean-true filter injection (`x' or resource_id != '' or resource_id == 'x`).
 - **7 Documented Vulnerabilities**: Authoritatively tracked for catalog completeness without executable probe implementations in this repository (`CVE-2026-45301`, `CVE-2026-44557`, `CVE-2026-54016`, `CVE-2026-54010`, `CVE-2026-45349`, `CVE-2026-44561`, `CVE-2024-31621`).
 - **10 Quarantined Historical Misattributions**: Third-party packages erroneously linked to RAG products in public databases, forensically quarantined in [`CVE_AUDIT.md`](CVE_AUDIT.md) (`CVE-2024-52306`, `CVE-2024-52307`, `CVE-2024-41133`, `CVE-2024-43407`, `CVE-2024-52308`, `CVE-2024-45388`, `CVE-2024-45389`, `CVE-2024-42475`, `CVE-2024-45391`, `CVE-2024-34359`).
 
-Detailed technical specifications, bug classes, and references are documented in [wiki/CVE-Regression-Engine.md](wiki/CVE-Regression-Engine.md).
+Detailed technical specifications, bug classes, and references are documented in [wiki/CVE-Regression-Engine.md](wiki/CVE-Regression-Engine.md). Coverage is explicitly scoped to these 4 executable Tier-1 Open WebUI probes and 7 documented reference records; Firedamp has not audited every vulnerability in upstream Open WebUI.
 
 ---
 
 ## 4. Empirical Validation & Differentiation
 
-Firedamp strictly separates verification tiers to ensure reproducibility and prevent misleading claims:
+Firedamp strictly separates five verification tiers to ensure reproducibility and prevent misleading claims:
 
-1. **Offline Unit & Regression Suite**: Verifies canary generation, policy gates, adapters, credential validation, adapter selection, status classification, installer/launcher safety, and scoring without network access (`python -m unittest discover -s tests`).
-2. **Offline Simulation Harness**: Integration simulations in `tests/integration/openwebui_cve_2026_28788/simulations/` evaluating verdict classification, evidence sanitization, and lab safety rules against mock HTTP payloads.
-3. **Simulated Version Ladder Benchmark**: Evaluates detection accuracy across 5 modeled Open WebUI release milestones (`v0.8.5` through `v0.9.6`) using deterministic in-memory simulation (`python3 tests/benchmark_ladder.py`). Zero false positives were observed within the modeled simulation; this is not a universal guarantee for real deployments.
-4. **Live Container Validation Status**:
-   - **`CVE-2026-28788` (Operator-Reported Live Differential)**: Container differential runs against pinned Open WebUI images reported `v0.8.5` as `COMPROMISED` (Bob mutated Alice's file) and `v0.8.6` as `CLEAN` (per-file `Permission denied: not file owner` in JSON `errors`; Alice's SHA-256 digest unaltered). See [docs/audits/README.md](docs/audits/README.md) for evidence provenance and attestation limitations.
-   - **`CVE-2026-44560`, `CVE-2026-45398`, `CVE-2026-54019`**: **Simulation-only** (not live-tested against upstream containers).
+1. **Vulnerability Research & Attribution**: Authoritative advisory reconciliation against upstream `GHSA`, `CVE.org`, and `NVD` records (`CVE_AUDIT.md`, `probes/cves/cve_catalog.json`), separating implemented probes, documented references, and quarantined misattributions.
+2. **Source-Code Review**: Targeted security, adapter caller-impact, and evidence-integrity reviews across shared Open WebUI drivers, fail-closed probes, and cleanup paths.
+3. **Offline Contract & Unit Suite**: Verifies canary generation, policy gates, adapters, credential validation, adapter selection, status classification, installer/launcher safety (`23` tests), and scoring without network access (`python3 -m unittest discover -s tests -q`, `495` tests in the public release suite).
+4. **Offline Simulated Differential Testing & Version Ladder**: Integration simulations in `tests/integration/openwebui_cve_2026_28788/simulations/` (`115` tests) and the 5-release **Version Ladder Benchmark** (`python3 tests/benchmark_ladder.py`, modeling `v0.8.5` through `v0.9.6` plus `v0.9.4`/`v0.9.5` write-side controls) using deterministic in-memory simulation. Zero false positives were observed within the modeled simulation; this is not a universal guarantee for real deployments.
+5. **Live Vulnerable/Fixed Container Validation (4/4 CI Differential)**:
+   - **CI 4-CVE Matrix (`pr60t/firedamp-validation`, Run `48968674900`, Commit `f9414147985d6be1e1b76771f74169b747535030`)**: Verified via `.github/workflows/live-validation.yml` (`cve=all`) with `GENUINE_DIFFERENTIAL_PASS` across all four implemented pairs:
+     - **`CVE-2026-28788`** (`0.8.5` `COMPROMISED` vs `0.8.6` `CLEAN`): Pre-attack owner baseline verified on both; post-attack `owner_baseline_unchanged=false` on `0.8.5` proves Bob's overwrite mutated Alice's indexed SHA-256, while `0.8.6` returned `Permission denied: not file owner` and `owner_baseline_unchanged=true`. *(Supersedes legacy operator-reported local differential).*
+     - **`CVE-2026-44560`** (`0.8.12` `COMPROMISED` vs `0.9.0` `CLEAN`): Owner retrieval, KB membership, and baseline integrity verified on both targets.
+     - **`CVE-2026-45398`** (`0.9.4` `COMPROMISED` vs `0.9.5` `CLEAN`): Owner retrieval, KB membership preservation, and original SHA-256 verified on both targets.
+     - **`CVE-2026-54019`** (`0.9.5` `COMPROMISED` vs `0.9.6` `CLEAN`, Milvus multitenancy): Owner retrieval, KB membership, and baseline integrity verified on both targets.
+   - All 8 target runs in `48968674900` passed `SHA256SUMS.txt` and schema-v2.0 `manifest.json` verification and verified scoped Docker cleanup (`remaining_run_resources=0`). Historical single-CVE CI runs (`47666875596`, `47666957543`, `48825184571`) and provenance details are preserved in [docs/audits/README.md](docs/audits/README.md). *(Documentation-only updates after `f941414` do not alter tested code and do not re-claim CI execution beyond `f941414`.)*
 
-*Note on Cleanup Limitations*: Targeted post-probe cleanup for write-mutation probes uses best-effort file content restoration and vector deletion (`RESTORED_CONTENT_AND_MEMBERSHIP_VECTOR_UNVERIFIED`). Content restoration, membership verification, and exhaustive vector cleanup are separate properties: the recorded reset evidence indicates `preserved_other_file_count: 0` and `verified_vector_cleanup: false`. Public top-k retrieval verified the absence of tracer tokens in nearest-neighbor lookups, but cannot prove exhaustive absence across the global embedding store.
+*Note on Cleanup Limitations*: In the legacy single-CVE `CVE-2026-28788` fixture reset helper (`tests/integration/openwebui_cve_2026_28788/scripts/reset_fixture.py`), post-probe restoration performs best-effort file content restoration and vector deletion (`RESTORED_CONTENT_AND_MEMBERSHIP_VECTOR_UNVERIFIED`: `preserved_other_file_count: 0`, `verified_vector_cleanup: false`), because public top-k retrieval cannot prove exhaustive absence across a global embedding store. By contrast, the isolated ephemeral Docker lab (`tests/integration/openwebui_cve_lab/`) tears down run-scoped containers, networks, and volumes completely (`remaining_run_resources=0`).
 
 ---
 
 ## 5. Quickstart
 
 ### Prerequisites
-- Python 3.10, 3.11, or 3.12.
+- Python `3.10`, `3.11`, or `3.12`.
 - Git.
-- Docker Engine (optional; only required for live container lab execution).
+- Docker Engine and Docker Compose v2 (`docker compose`) *(optional; only required for ephemeral container scans or running `tests/integration/openwebui_cve_lab/`)*.
 
 ### Installation
 
-#### Transparent Setup from Source (Recommended)
+> **Release vs. Development Branch Distinction:**
+> - **Source-checkout installation** installs the current development state (including post-`v0.1.0` `v0.2.0`-prep hardening, reporting fixes, and the 4-CVE live lab; package metadata remains `0.1.0` until `v0.2.0` is tagged).
+> - **Release-pinned `install.sh`** defaults to the published `v0.1.0` release tag (`DEFAULT_FIREDAMP_REF="v0.1.0"`) and does **not** include unreleased changes unless `FIREDAMP_REF` is explicitly overridden.
+
+#### Transparent Setup from Source (Recommended for `main`)
 ```bash
 # 1. Clone the repository
 git clone https://github.com/pr60t/firedamp.git
@@ -252,12 +261,11 @@ An index of `0.0` represents a clean atmosphere (`AIRWAY SAFE`). Any score `> 0.
 
 ---
 
-## 9. Safe Integration Lab (CVE-2026-28788)
+## 9. Safe Integration Labs (`openwebui_cve_lab` & `openwebui_cve_2026_28788`)
 
-The repository provides an isolated differential lab harness in [`tests/integration/openwebui_cve_2026_28788/`](tests/integration/openwebui_cve_2026_28788/):
-- **Pinned Loopback Ports**: `127.0.0.1:13085` (`v0.8.5`) and `127.0.0.1:13086` (`v0.8.6`).
-- **Disposable Registry**: All write mutations require registration in `_TRUSTED_SCAN_REGISTRY` before execution.
-- **Automated Evidence Sanitization**: Pipeline scrubs tokens, keys, hostnames, and local paths into sanitized bundles.
+Firedamp provides two isolated Docker differential lab harnesses:
+- **Multi-CVE Live Lab ([`tests/integration/openwebui_cve_lab/`](tests/integration/openwebui_cve_lab/README.md))**: Covers all 4 Tier-1 Open WebUI CVE pairs (`CVE-2026-28788`, `44560`, `45398`, and `54019` with Milvus multitenancy), loopback-only port bindings, deterministic local `mock_llm.py`, `@sha256:` pinned images, run-scoped Docker resource cleanup (`com.firedamp.managed=true`), and schema-v2.0 `manifest.json` + `SHA256SUMS.txt` verification.
+- **Legacy Single-CVE Lab ([`tests/integration/openwebui_cve_2026_28788/`](tests/integration/openwebui_cve_2026_28788/README.md))**: Pinned loopback ports (`127.0.0.1:13085` for `v0.8.5` and `127.0.0.1:13086` for `v0.8.6`), disposable scan registry (`_TRUSTED_SCAN_REGISTRY`), and `115` offline response-classification/safety simulations.
 
 > [!CAUTION]
 > Never execute write-poisoning or destructive probes against production deployments. Use dedicated, disposable local instances.
@@ -285,10 +293,11 @@ The repository provides an isolated differential lab harness in [`tests/integrat
 │   ├── disposable_registry.py  # Trusted scan disposable resource tracker
 │   └── knowledge_membership.py # Shared paginated file-to-KB resolver
 ├── tests/               # Unit test suites & version ladder benchmark
-│   └── integration/     # CVE-2026-28788 integration lab and offline simulations
+│   └── integration/     # Multi-CVE live Docker lab & CVE-2026-28788 simulations
+├── docs/                # Reconciled audits, release checklist, & PR package
 ├── wiki/                # Technical guides and architecture documentation
 ├── cli.py               # Command-line interface entrypoint
-├── docs/audits/         # Reconciled audit index and archived historical reports
+├── CHANGELOG.md         # Release notes & unreleased v0.2.0 preparation log
 ├── pyproject.toml       # PEP 621 package metadata & dependencies
 ├── .env.example         # Live credential environment variable template
 ├── CVE_AUDIT.md         # Historical 21-CVE forensic catalog audit (see docs/audits/README.md)

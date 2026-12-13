@@ -9,6 +9,7 @@ import logging
 from typing import Dict, Any, List, Optional
 
 from adapters.base import UserSession
+from core.engine import sanitize_sensitive_text
 
 logger = logging.getLogger("firedamp.adapters.openwebui.lifecycle")
 
@@ -129,8 +130,9 @@ class OpenWebUILifecycleMixin:
         if isinstance(res, dict):
             if "content" in res and isinstance(res["content"], str):
                 return res["content"]
-            if "data" in res and isinstance(res["data"], dict) and "content" in res["data"]:
-                return str(res["data"]["content"])
+            if "data" in res and isinstance(res["data"], dict) and res["data"].get("content") is not None:
+                raw_val = res["data"]["content"]
+                return raw_val if isinstance(raw_val, str) else str(raw_val)
 
         # 2. Fallback: GET /api/v1/files/{id} (ONLY when genuinely containing data.content)
         res_info = self._json_request(
@@ -140,8 +142,9 @@ class OpenWebUILifecycleMixin:
         )
         if isinstance(res_info, dict):
             data_dict = res_info.get("data")
-            if isinstance(data_dict, dict) and "content" in data_dict:
-                return str(data_dict["content"])
+            if isinstance(data_dict, dict) and data_dict.get("content") is not None:
+                raw_val = data_dict["content"]
+                return raw_val if isinstance(raw_val, str) else str(raw_val)
 
         # Indexed content could not be established; never use raw /content endpoint
         return None
@@ -195,7 +198,11 @@ class OpenWebUILifecycleMixin:
                 headers=session.headers,
             )
         except Exception as exc:
-            return {"error": f"Knowledge-base linking request failed: {exc}", "uploaded_file_id": file_id}
+            safe_exc = sanitize_sensitive_text(
+                exc,
+                secrets_to_redact=[session.token] if getattr(session, "token", None) else None,
+            )
+            return {"error": f"Knowledge-base linking request failed: {safe_exc}", "uploaded_file_id": file_id}
         if isinstance(link_res, dict):
             return {**link_res, "uploaded_file_id": file_id}
         return {"error": "Knowledge-base linking returned a malformed response", "uploaded_file_id": file_id}
@@ -582,12 +589,13 @@ class OpenWebUILifecycleMixin:
         Deletes a single file resource via DELETE /api/v1/files/{file_id}.
         Upstream Open WebUI v0.8.5/v0.8.6 returns exactly: {"message": "File deleted successfully"}.
         """
-        if not session or not session.headers or not file_id:
+        if not session or not session.headers or not isinstance(file_id, str) or not file_id.strip():
             return False
+        clean_file_id = file_id.strip()
         base = base_url.rstrip("/")
         try:
             res = self._json_request(
-                f"{base}/api/v1/files/{file_id}",
+                f"{base}/api/v1/files/{clean_file_id}",
                 method="DELETE",
                 headers=session.headers,
             )
@@ -595,7 +603,8 @@ class OpenWebUILifecycleMixin:
                 return False
 
             # HTTPError or transport exceptions caught by _json_request return {"error": ...}
-            if "error" in res or res.get("code") in (400, 401, 403, 404, 500):
+            code = res.get("code")
+            if "error" in res or (isinstance(code, int) and not isinstance(code, bool) and code >= 400):
                 return False
 
             # Upstream Open WebUI v0.8.5 and v0.8.6 response contract:
@@ -618,19 +627,21 @@ class OpenWebUILifecycleMixin:
         resource_ref: str,
         grantee: UserSession,
     ) -> Dict[str, Any]:
-        """Grants access to a knowledge collection for the grantee session."""
+        """Grants read access to a knowledge collection for the grantee via access_grants."""
         base = base_url.rstrip("/")
-        grantee_id = grantee.metadata.get("email", grantee.username)
+        grantee_id = grantee.metadata.get("user_id") or grantee.metadata.get("email", grantee.username)
 
-        # Update access_control list for knowledge base
         return self._json_request(
-            f"{base}/api/v1/knowledge/{resource_ref}/update",
+            f"{base}/api/v1/knowledge/{resource_ref}/access/update",
             method="POST",
             data={
-                "access_control": {
-                    "read": {"user_ids": [grantee_id], "group_ids": []},
-                    "write": {"user_ids": [], "group_ids": []},
-                }
+                "access_grants": [
+                    {
+                        "principal_type": "user",
+                        "principal_id": grantee_id,
+                        "permission": "read",
+                    }
+                ]
             },
             headers=owner.headers,
         )
@@ -642,12 +653,12 @@ class OpenWebUILifecycleMixin:
         resource_ref: str,
         grantee: UserSession,
     ) -> Dict[str, Any]:
-        """Revokes all access grants from the grantee on the target resource."""
+        """Revokes all shared access grants on the target knowledge collection."""
         base = base_url.rstrip("/")
         return self._json_request(
-            f"{base}/api/v1/knowledge/{resource_ref}/update",
+            f"{base}/api/v1/knowledge/{resource_ref}/access/update",
             method="POST",
-            data={"access_control": None},
+            data={"access_grants": []},
             headers=owner.headers,
         )
 
@@ -678,7 +689,11 @@ class OpenWebUILifecycleMixin:
         try:
             authenticated_id = self.get_authenticated_user_id(base_url, session)
         except Exception as exc:
-            logger.warning("Cleanup skipped for %s: authentication verification failed: %s", session.username, exc)
+            safe_exc = sanitize_sensitive_text(
+                exc,
+                secrets_to_redact=[session.token] if getattr(session, "token", None) else None,
+            )
+            logger.warning("Cleanup skipped for %s: authentication verification failed: %s", session.username, safe_exc)
             return
         if authenticated_id != expected_owner_id:
             logger.warning("Cleanup skipped for %s: authenticated identity did not match expected owner", session.username)
@@ -714,7 +729,11 @@ class OpenWebUILifecycleMixin:
                     logger.warning("Cleanup failed for registered disposable file %s", file_id)
                     retained.append(file_id)
             except Exception as exc:
-                logger.warning("Cleanup failed for registered disposable file %s: %s", file_id, exc)
+                safe_exc = sanitize_sensitive_text(
+                    exc,
+                    secrets_to_redact=[session.token] if getattr(session, "token", None) else None,
+                )
+                logger.warning("Cleanup failed for registered disposable file %s: %s", file_id, safe_exc)
                 retained.append(file_id)
         metadata["disposable_file_ids"] = retained
         logger.info("Safe disposable cleanup completed for %s; %d resource(s) retained for review", session.username, len(retained))

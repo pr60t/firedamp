@@ -1,0 +1,141 @@
+name: Firedamp Live CVE Differential Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      cve:
+        description: "Predefined local CVE differential pair to validate"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - CVE-2026-28788
+          - CVE-2026-44560
+          - CVE-2026-45398
+          - CVE-2026-54019
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-validation-${{ github.ref }}-${{ inputs.cve }}
+  cancel-in-progress: true
+
+jobs:
+  live-differential-validation:
+    name: Live Container Validation (${{ matrix.cve }})
+    # Pin ubuntu-24.04 (Docker 28 storage driver) instead of ubuntu-26.04 (Docker 29 containerd
+    # dual image-store) while preserving standard 2-vCPU / 8-GB RAM / 14-GB SSD runner limits.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cve: ${{ fromJSON(inputs.cve == 'all' && '["CVE-2026-28788","CVE-2026-44560","CVE-2026-45398","CVE-2026-54019"]' || format('["{0}"]', inputs.cve)) }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Firedamp Runtime Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify Local Docker & Compose Availability
+        run: |
+          date -Is
+          df -h /
+          df -h /var/lib/docker || true
+          free -h
+          nproc
+          docker --version
+          docker compose version
+          docker info --format '{{.Driver}}'
+          docker system df
+
+      - name: Run Isolated Differential Lab (${{ matrix.cve }})
+        id: run_lab
+        env:
+          PYTHONUNBUFFERED: "1"
+          FIREDAMP_CI_EVIDENCE_DIR: "${{ runner.temp }}/firedamp-live-evidence/${{ github.run_id }}-${{ matrix.cve }}"
+        run: |
+          python -u tests/integration/openwebui_cve_lab/runner.py \
+            --cve "${{ matrix.cve }}" \
+            --evidence-class ci_generated_live \
+            --output-dir "$FIREDAMP_CI_EVIDENCE_DIR"
+
+      - name: Verify Sanitized Evidence Manifest & Checksums
+        if: success() || failure()
+        env:
+          PYTHONPATH: "${{ github.workspace }}"
+          LAB_OUTCOME: "${{ steps.run_lab.outcome }}"
+          FIREDAMP_CI_EVIDENCE_DIR: "${{ runner.temp }}/firedamp-live-evidence/${{ github.run_id }}-${{ matrix.cve }}"
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from tests.integration.openwebui_cve_lab.provenance import verify_ci_evidence_tree
+
+          root = Path(os.environ["FIREDAMP_CI_EVIDENCE_DIR"])
+          lab_outcome = os.environ.get("LAB_OUTCOME", "")
+          ok, msg = verify_ci_evidence_tree(
+              root,
+              lab_outcome=lab_outcome,
+              expected_classification="ci_generated_live",
+          )
+          stream = sys.stdout if ok else sys.stderr
+          print(msg, file=stream)
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Capture Post-Failure Host Resource & OOM Diagnostics
+        if: failure()
+        run: |
+          date -Is
+          df -h / || true
+          df -h /var/lib/docker || true
+          free -h || true
+          docker system df || true
+          docker ps -a --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}" || true
+          (dmesg -T 2>/dev/null || journalctl -k -n 40 --no-pager 2>/dev/null || true) | grep -iE "oom|killed process|out of memory|no space left" | tail -n 30 || true
+
+      - name: Safe Scoped Docker Resource Cleanup Verification
+        if: always()
+        run: |
+          # Remove only containers/networks/volumes labeled com.firedamp.managed=true
+          # belonging to this runner's lab projects; never run docker system prune.
+          for cid in $(docker ps -aq --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}"); do
+            docker stop -t 5 "$cid" || true
+            docker rm -f "$cid" || true
+          done
+          for nid in $(docker network ls -q --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}"); do
+            docker network rm "$nid" || true
+          done
+          for vid in $(docker volume ls -q --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}"); do
+            docker volume rm "$vid" || true
+          done
+          left_c=$(docker ps -aq --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}")
+          left_n=$(docker network ls -q --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}")
+          left_v=$(docker volume ls -q --filter "label=com.firedamp.managed=true" --filter "label=com.firedamp.cve=${{ matrix.cve }}")
+          if [ -n "${left_c}${left_n}${left_v}" ]; then
+            echo "Scoped cleanup left dangling Firedamp resources: c=[$left_c] n=[$left_n] v=[$left_v]" >&2
+            exit 1
+          fi
+
+      - name: Upload Sanitized Live Validation Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firedamp-live-evidence-${{ matrix.cve }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/firedamp-live-evidence/${{ github.run_id }}-${{ matrix.cve }}
+          retention-days: 14
+          if-no-files-found: warn

@@ -216,3 +216,16 @@ On 2026-11-23, live differential validation of CVE-2026-28788 was performed agai
   - `reproduce-v085.json` (`9ba70934d0418fe1fcf43ebfc62e306677e2103ab09fb3022f4d6817f8bbf95a`)
   - `reproduce-v086.json` (`f15517ffe4f8b2d46f3f9226116ff01d514d0b3f22bb1e9ed3d6d258dbe0fe15`)
 - The sanitized evidence bundle contains role-pseudonymized identifiers (`TARGET_FILE`, `TARGET_KNOWLEDGE_BASE`, `VICTIM_USER`, `ATTACKER_USER`) with complete credential redaction, preserving exact forensic status codes, hashes, and probe verdicts.
+
+---
+
+## 10. Addendum: 2026-12-06 CVE-2026-45398 Write-Side Probe Coverage Update
+
+> **Scope Supersession Notice:** The 2026-11-18 historical record in Section 2 and Section 4 above (`[Read-Side Retrieval Scope]`, prior to write-side implementation) is preserved for historical audit traceability and is superseded as of 2026-12-06 by the updated `probes/cves/cve_2026_45398.py` implementation.
+
+- **Advisory:** [GHSA-4g37-7p2c-38r9](https://github.com/open-webui/open-webui/security/advisories/GHSA-4g37-7p2c-38r9) (Open WebUI `<= 0.9.4`, fixed in `0.9.5`).
+- **Superseded Mechanism Coverage:** While `v0.9.4` gated unprivileged read-side collection queries (`/api/v1/retrieval/query/collection`, `/api/v1/retrieval/query/doc`), `POST /api/v1/retrieval/process/files/batch` validated file ownership (`db_file.user_id == user.id`) without invoking `_validate_collection_access(collection_name, access_type="write")`, permitting cross-tenant collection write injection when an attacker processed their own uploaded file into a victim's raw knowledge base UUID (`collection_name=<victim_kb_uuid>`).
+- **Updated Probe Execution (`probes/cves/cve_2026_45398.py`):**
+  1. Retains `POST /api/v1/retrieval/query/collection` and `POST /api/v1/retrieval/query/doc` as supplementary pre-injection read-side controls.
+  2. Provisions a separate attacker-owned disposable file (`bob_inj_file_id`) with a distinct injection canary (`bob_injection_canary`) and invokes `POST /api/v1/retrieval/process/files/batch` targeting Alice's raw knowledge base UUID without modifying Alice's existing files or KB membership.
+  3. Verifies exploit vs remediation via Alice owner-side readback (`query_collection`), HTTP `403` rejection on `0.9.5`, and strict post-attack preservation of Alice's original file hash and KB membership (`INCONCLUSIVE` on any preservation failure or readback transport/5xx error). Does **not** exercise external URL routes (`/process/web`, `/process/youtube`).

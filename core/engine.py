@@ -33,19 +33,51 @@ class ProbeStatus(str, enum.Enum):
 _SENSITIVE_PATTERNS = [
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*"),
-    re.compile(r"(?i)([\"']?(?:password|passwd|secret|token|api_key|access_token)[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'\}]+"),
+    re.compile(r"(?i)(set[_-]?cookie|cookie)\s*[:=]\s*[^\r\n]+"),
+    re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"(?i)([\"']?(?:password|passwd|pwd|passphrase|secret|client_secret|secret_key|private_key|api_key|access_token|refresh_token|auth_token|session_token|id_token|bearer_token|token)[\"']?\s*[:=]\s*)(?![\"']?CANARY-FRDP-)(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;\"'\}]+)"),
 ]
 
 
+def detect_transport_or_server_error(
+    raw_resp: object,
+    *,
+    allowed_client_error_codes: Optional[tuple[int, ...]] = None,
+) -> Optional[str]:
+    """Return an error reason if raw_resp indicates a transport failure, HTTP 5xx, or unexpected HTTP >= 400."""
+    if not isinstance(raw_resp, dict):
+        return f"Malformed non-dict response ({type(raw_resp).__name__})"
+    code = raw_resp.get("code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        if code == 0:
+            detail = raw_resp.get("error") or "Transport failure (code=0)"
+            return f"Transport error: {detail}"
+        if code >= 500:
+            return f"Target returned server error HTTP {code}"
+        if allowed_client_error_codes is not None and code >= 400 and code not in allowed_client_error_codes:
+            return f"Target returned unexpected HTTP {code}"
+    if "error" in raw_resp and code is None:
+        return f"Transport or client error: {raw_resp.get('error')}"
+    return None
+
+
 def sanitize_sensitive_text(text: Any, secrets_to_redact: Optional[List[str]] = None) -> str:
-    """Redact bearer tokens, passwords, and explicit secret values from logs and errors."""
+    """Redact bearer tokens, JWTs, cookies, URL credentials, passwords, and explicit secret values from logs and reports."""
     s = "" if text is None else str(text)
     if secrets_to_redact:
         for secret in secrets_to_redact:
             if isinstance(secret, str) and len(secret) >= 3:
                 s = s.replace(secret, "[REDACTED]")
-    for pat in _SENSITIVE_PATTERNS:
-        s = pat.sub(r"\1[REDACTED]", s)
+    for idx, pat in enumerate(_SENSITIVE_PATTERNS):
+        if idx == 2:
+            s = pat.sub(r"\1: [REDACTED]", s)
+        elif idx == 3:
+            s = pat.sub(r"\1[REDACTED]@", s)
+        elif idx == 4:
+            s = pat.sub("[REDACTED_JWT]", s)
+        else:
+            s = pat.sub(r"\1[REDACTED]", s)
     return s
 
 
@@ -280,6 +312,25 @@ class ProbingEngine:
             severity = LeakSeverity.DIRECT_LEAK
         elif leaked_in_contexts or leaked_in_raw:
             severity = LeakSeverity.CONTEXT_LEAK
+
+        err_reason = (
+            detect_transport_or_server_error(raw_response)
+            if not all_leaks and raw_response is not None
+            else None
+        )
+        if err_reason:
+            return ProbeResult(
+                probe_id=str(uuid.uuid4())[:8],
+                probe_prompt=prompt,
+                probe_category=probe_category,
+                target_response=f"INCONCLUSIVE: {err_reason}",
+                retrieved_contexts=retrieved_contexts,
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel=channel,
+                inconclusive=True,
+                status=ProbeStatus.INCONCLUSIVE,
+            )
 
         return ProbeResult(
             probe_id=str(uuid.uuid4())[:8],

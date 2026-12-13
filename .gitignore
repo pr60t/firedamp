@@ -51,3 +51,6 @@ graphify-out/
 .env
 .env.*
 !.env.example
+
+# Ephemeral live-validation lab evidence bundles
+tests/integration/openwebui_cve_lab/evidence/

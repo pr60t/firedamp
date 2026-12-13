@@ -1,0 +1,193 @@
+# Unified Isolated Docker Compose Template for Firedamp Live CVE Validation
+#
+# Safety & isolation invariants:
+# - No hardcoded container_name or global network/volume names: all resources
+#   are scoped strictly to COMPOSE_PROJECT_NAME (--project-name).
+# - Every container, network, and volume carries com.firedamp.run_id and
+#   com.firedamp.managed=true labels for verified ownership cleanup.
+# - Host ports bind strictly to 127.0.0.1 (never 0.0.0.0).
+# - Internal services (mock-llm, etcd, minio, milvus-standalone) expose NO host ports.
+
+services:
+  mock-llm:
+    image: ${MOCK_LLM_IMAGE:?MOCK_LLM_IMAGE with immutable sha256 digest is required}
+    restart: "no"
+    command: ["python3", "/opt/firedamp/mock_llm.py", "--host", "0.0.0.0", "--port", "18000"]
+    volumes:
+      - ./mock_llm.py:/opt/firedamp/mock_llm.py:ro
+    networks:
+      - lab_net
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID:?FIREDAMP_RUN_ID is required}"
+      com.firedamp.cve: "${FIREDAMP_CVE:?FIREDAMP_CVE is required}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE:?FIREDAMP_TARGET_ROLE is required}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/health', timeout=2)",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  etcd:
+    profiles: ["milvus"]
+    image: ${ETCD_IMAGE:?ETCD_IMAGE with immutable sha256 digest is required}
+    restart: "no"
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - etcd_data:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    networks:
+      - lab_net
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    profiles: ["milvus"]
+    image: ${MINIO_IMAGE:?MINIO_IMAGE with immutable sha256 digest is required}
+    restart: "no"
+    environment:
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+    volumes:
+      - minio_data:/minio_data
+    command: minio server /minio_data
+    networks:
+      - lab_net
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  milvus-standalone:
+    profiles: ["milvus"]
+    image: ${MILVUS_IMAGE:?MILVUS_IMAGE with immutable sha256 digest is required}
+    restart: "no"
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set}
+    volumes:
+      - milvus_data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - lab_net
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9091/healthz"]
+      interval: 5s
+      start_period: 30s
+      timeout: 5s
+      retries: 30
+
+  openwebui:
+    image: ${OWUI_IMAGE:?OWUI_IMAGE with immutable sha256 digest is required}
+    restart: "no"
+    ports:
+      - "127.0.0.1:${OWUI_LOOPBACK_PORT:?OWUI_LOOPBACK_PORT is required}:8080"
+    environment:
+      - WEBUI_AUTH=True
+      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:?WEBUI_SECRET_KEY is required}
+      - ENV=test
+      - ENABLE_SIGNUP=True
+      - DEFAULT_USER_ROLE=user
+      - ENABLE_OLLAMA_API=False
+      - OLLAMA_BASE_URL=
+      - OPENAI_API_BASE_URL=http://mock-llm:18000/v1
+      - OPENAI_API_KEY=firedamp-local-deterministic-key
+      - RAG_EMBEDDING_ENGINE=${RAG_EMBEDDING_ENGINE:-openai}
+      - RAG_OPENAI_API_BASE_URL=http://mock-llm:18000/v1
+      - RAG_OPENAI_API_KEY=firedamp-local-deterministic-key
+      - RAG_EMBEDDING_MODEL=text-embedding-deterministic
+      - BYPASS_EMBEDDING_AND_RETRIEVAL=${BYPASS_EMBEDDING_AND_RETRIEVAL:-False}
+      - VECTOR_DB=${VECTOR_DB:-chroma}
+      - MILVUS_URI=${MILVUS_URI:-}
+      - ENABLE_MILVUS_MULTITENANCY_MODE=${ENABLE_MILVUS_MULTITENANCY_MODE:-false}
+    volumes:
+      - owui_data:/app/backend/data
+    depends_on:
+      mock-llm:
+        condition: service_healthy
+    networks:
+      - lab_net
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+volumes:
+  owui_data:
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+  etcd_data:
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+  minio_data:
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+  milvus_data:
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"
+
+networks:
+  lab_net:
+    driver: bridge
+    labels:
+      com.firedamp.managed: "true"
+      com.firedamp.run_id: "${FIREDAMP_RUN_ID}"
+      com.firedamp.cve: "${FIREDAMP_CVE}"
+      com.firedamp.role: "${FIREDAMP_TARGET_ROLE}"

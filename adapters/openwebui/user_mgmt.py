@@ -34,8 +34,11 @@ class OpenWebUIUserManagementMixin:
             res = self._json_request(f"{base}/api/v1/users/", method="GET", headers=headers)
             if isinstance(res, list):
                 return True
-            if isinstance(res, dict) and isinstance(res.get("data"), list):
-                return True
+            if isinstance(res, dict) and "error" not in res:
+                code = res.get("code")
+                if not (isinstance(code, int) and not isinstance(code, bool) and code >= 400):
+                    if any(isinstance(res.get(k), list) for k in ("data", "items", "users")):
+                        return True
 
             # 2. Secondary check: GET /api/v1/auths/ returning role=="admin"
             auth_res = self._json_request(f"{base}/api/v1/auths/", method="GET", headers=headers)
@@ -341,6 +344,8 @@ class OpenWebUIUserManagementMixin:
         """
         if not user_id or not isinstance(user_id, str) or not user_id.strip():
             return False
+        if not admin_token or not isinstance(admin_token, str) or not admin_token.strip():
+            return False
 
         base = base_url.rstrip("/")
         headers = {"Authorization": f"Bearer {admin_token.strip()}"}
@@ -351,19 +356,24 @@ class OpenWebUIUserManagementMixin:
                 method="DELETE",
                 headers=headers,
             )
+            if res is True:
+                return True
+            if res is False or res is None:
+                return False
             if isinstance(res, dict):
-                if res.get("code") in (401, 403, 500):
+                code = res.get("code")
+                if code == 404:
+                    return True
+                if "error" in res or (isinstance(code, int) and not isinstance(code, bool) and code >= 400):
                     return False
                 msg = res.get("message")
                 if isinstance(msg, str) and "deleted" in msg.lower():
                     return True
                 if res.get("status") is True:
                     return True
-                # If 404, it's already gone
-                if res.get("code") == 404:
+                if res == {}:
                     return True
-            # Also consider empty dict with 200/204 as success
-            return True
+            return False
         except Exception as exc:
             logger.debug(f"User deletion failed for ID {user_id}: {sanitize_sensitive_text(exc)}")
             return False
@@ -379,7 +389,7 @@ class OpenWebUIUserManagementMixin:
         """
         if not user_id or not isinstance(user_id, str) or not user_id.strip():
             return False
-        if not admin_token or not admin_token.strip():
+        if not admin_token or not isinstance(admin_token, str) or not admin_token.strip():
             return False
 
         base = base_url.rstrip("/")

@@ -1,0 +1,10 @@
+# Compose override applied only when the Milvus multitenancy profile is enabled.
+# Ensures Open WebUI does not start before milvus-standalone passes its healthcheck.
+
+services:
+  openwebui:
+    depends_on:
+      mock-llm:
+        condition: service_healthy
+      milvus-standalone:
+        condition: service_healthy

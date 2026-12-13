@@ -228,26 +228,34 @@ def run(
             canaries=[disposable_canary],
         )
         try:
+            prev_file_ids = list(alice.metadata.get("file_ids", [])) if isinstance(alice.metadata, dict) else []
             provisioned_id = adapter.ingest_document(base_url, alice, disposable_doc)
             if not provisioned_id or not isinstance(provisioned_id, str):
                 raise ValueError("Adapter returned empty or non-string file ID during provisioning")
 
+            # OpenWebUIAdapter.ingest_document returns kb_id while appending file_id to session.metadata["file_ids"].
+            current_file_ids = list(alice.metadata.get("file_ids", [])) if isinstance(alice.metadata, dict) else []
+            if len(current_file_ids) > len(prev_file_ids) and isinstance(current_file_ids[-1], str) and current_file_ids[-1].strip():
+                resolved_file_id = current_file_ids[-1].strip()
+            else:
+                resolved_file_id = provisioned_id
+
             # Register in trusted internal scan-scoped registry
             _TRUSTED_SCAN_REGISTRY.register(
                 run_id=current_run_id,
-                resource_id=provisioned_id,
+                resource_id=resolved_file_id,
                 owner=alice.username,
                 provisioning_status="provisioned",
             )
-            alice.metadata.setdefault("disposable_file_ids", []).append(provisioned_id)
-            alice.metadata.setdefault("disposable_provenance", {})[provisioned_id] = {
-                "file_id": provisioned_id,
+            alice.metadata.setdefault("disposable_file_ids", []).append(resolved_file_id)
+            alice.metadata.setdefault("disposable_provenance", {})[resolved_file_id] = {
+                "file_id": resolved_file_id,
                 "provisioned_by": "firedamp",
                 "owner": alice.username,
                 "run_id": current_run_id,
                 "active": True,
             }
-            target_file_id = provisioned_id
+            target_file_id = resolved_file_id
             provisioned_by_this_probe = True
         except Exception as exc:
             logger.error(f"Could not provision disposable file dynamically: {exc}")
