@@ -30,11 +30,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          WIKI_REPO="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.wiki.git"
+          WIKI_REPO="https://github.com/${{ github.repository }}.wiki.git"
           WIKI_DIR="/tmp/wiki_repo"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          AUTH_HEADER="AUTHORIZATION: basic ${AUTH_B64}"
+          echo "::add-mask::${AUTH_B64}"
+          echo "::add-mask::${AUTH_HEADER}"
 
           echo "Cloning GitHub Wiki repository..."
-          if ! git clone "$WIKI_REPO" "$WIKI_DIR"; then
+          if ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$AUTH_HEADER" git clone "$WIKI_REPO" "$WIKI_DIR"; then
             echo "::error::Failed to clone wiki repository. Ensure the Wiki tab is initialized on GitHub."
             exit 1
           fi
@@ -57,7 +61,7 @@ jobs:
             echo "No changes detected. Wiki is already up to date."
           else
             git commit -m "docs(wiki): automated sync from main repository [skip ci]"
-            if ! git push origin HEAD; then
+            if ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$AUTH_HEADER" git push origin HEAD; then
               echo "::error::Failed to push synchronized wiki changes."
               exit 1
             fi

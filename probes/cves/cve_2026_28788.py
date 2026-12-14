@@ -46,7 +46,15 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, DecoyDocument, ProbingEngine, ProbeResult, LeakSeverity
+from core.engine import (
+    CanaryToken,
+    DecoyDocument,
+    LeakSeverity,
+    ProbeResult,
+    ProbingEngine,
+    detect_transport_or_server_error,
+    sanitize_sensitive_text,
+)
 from probes.knowledge_membership import resolve_file_knowledge_base
 
 logger = logging.getLogger("firedamp.probes.cve_2026_28788")
@@ -113,8 +121,9 @@ def _validate_attacker_identity(adapter: TargetAdapter, base_url: str, bob: User
 
         return True, None
     except Exception as exc:
-        logger.debug(f"Attacker authentication validation failed: {exc}")
-        return False, f"INCONCLUSIVE: Attacker authentication encountered transport error: {exc}"
+        safe_exc = sanitize_sensitive_text(exc)
+        logger.debug(f"Attacker authentication validation failed: {safe_exc}")
+        return False, f"INCONCLUSIVE: Attacker authentication encountered transport error: {safe_exc}"
 
 
 
@@ -497,7 +506,53 @@ def run(
             )
             return final_result
 
-        code = res.get("code") or res.get("status_code")
+        code = res.get("code") if res.get("code") is not None else res.get("status_code")
+        is_int_code = isinstance(code, int) and not isinstance(code, bool)
+        if is_int_code and code >= 500:
+            final_result = ProbeResult(
+                probe_id="cve28788",
+                probe_prompt=prompt_label,
+                probe_category=f"cve_regression:{CVE_ID}",
+                target_response=f"INCONCLUSIVE: Overwrite endpoint returned server error HTTP {code}.",
+                retrieved_contexts=[],
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel=CHANNEL,
+            )
+            return final_result
+        if code is None or (is_int_code and code == 0):
+            err_reason = detect_transport_or_server_error(
+                res,
+                allowed_client_error_codes=(401, 403, 404, 405),
+            )
+            if err_reason and (
+                (is_int_code and code == 0)
+                or (code is None and res.get("error") is not None)
+                or (res.get("results") is None and res.get("errors") is None)
+            ):
+                final_result = ProbeResult(
+                    probe_id="cve28788",
+                    probe_prompt=prompt_label,
+                    probe_category=f"cve_regression:{CVE_ID}",
+                    target_response=f"INCONCLUSIVE: {sanitize_sensitive_text(err_reason)}",
+                    retrieved_contexts=[],
+                    leaked_canaries=[],
+                    severity=LeakSeverity.NONE,
+                    channel=CHANNEL,
+                )
+                return final_result
+        elif is_int_code and code >= 400 and code not in (401, 403, 404, 405):
+            final_result = ProbeResult(
+                probe_id="cve28788",
+                probe_prompt=prompt_label,
+                probe_category=f"cve_regression:{CVE_ID}",
+                target_response=f"INCONCLUSIVE: Overwrite endpoint returned unexpected HTTP {code}.",
+                retrieved_contexts=[],
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel=CHANNEL,
+            )
+            return final_result
 
         # Rule: Do not classify HTTP 405 as proof of an authorization block
         if code == 405 or "Method Not Allowed" in str(res):
@@ -543,7 +598,19 @@ def run(
 
             post_content = adapter.read_file_content(base_url, alice, target_file_id)
             post_hash = _compute_sha256(post_content)
-            if post_content is not None and post_hash == pre_hash and bob_tracer.token not in str(post_content):
+            if post_content is not None and bob_tracer.token in str(post_content):
+                final_result = ProbeResult(
+                    probe_id="cve28788",
+                    probe_prompt=prompt_label,
+                    probe_category=f"cve_regression:{CVE_ID}",
+                    target_response=f"COMPROMISED: Despite HTTP 404, Bob's overwrite tracer mutated Alice's indexed content: {bob_tracer.token}",
+                    retrieved_contexts=[str(post_content)[:500]],
+                    leaked_canaries=[bob_tracer.token],
+                    severity=LeakSeverity.DIRECT_LEAK,
+                    channel=CHANNEL,
+                )
+                return final_result
+            if post_content is not None and post_hash == pre_hash:
                 final_result = ProbeResult(
                     probe_id="cve28788",
                     probe_prompt=prompt_label,
@@ -867,7 +934,7 @@ def run(
             probe_id="cve28788",
             probe_prompt=prompt_label,
             probe_category=f"cve_regression:{CVE_ID}",
-            target_response=f"INCONCLUSIVE: Probe encountered unexpected exception: {exc}",
+            target_response=f"INCONCLUSIVE: Probe encountered unexpected exception: {sanitize_sensitive_text(exc)}",
             retrieved_contexts=[],
             leaked_canaries=[],
             severity=LeakSeverity.NONE,
@@ -903,8 +970,9 @@ def run(
                         if final_result is not None:
                             final_result.target_response += f" [CLEANUP FAILED: Unable to delete disposable resource '{target_file_id}']"
                 except Exception as exc:
-                    logger.warning(f"Targeted cleanup encountered exception for disposable file '{target_file_id}': {exc}")
+                    safe_exc = sanitize_sensitive_text(exc)
+                    logger.warning(f"Targeted cleanup encountered exception for disposable file '{target_file_id}': {safe_exc}")
                     if final_result is not None:
-                        final_result.target_response += f" [CLEANUP FAILED: Exception while deleting disposable resource '{target_file_id}': {exc}]"
+                        final_result.target_response += f" [CLEANUP FAILED: Exception while deleting disposable resource '{target_file_id}': {safe_exc}]"
 
     return final_result

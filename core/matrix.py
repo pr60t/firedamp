@@ -13,7 +13,13 @@ from enum import Enum
 from typing import Dict, Any, List, Optional, Tuple, Set
 
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity
+from core.engine import (
+    CanaryToken,
+    ProbingEngine,
+    ProbeResult,
+    LeakSeverity,
+    detect_transport_or_server_error,
+)
 
 logger = logging.getLogger("firedamp.core.matrix")
 
@@ -120,19 +126,49 @@ class StructuralDiffComparator:
         if leaked:
             return AuthorizationStatus.BYPASS_LEAK, list(leaked), 1.0, "Canary leaked in response body"
 
-        # 2. Check HTTP status code
+        # 2. Fail closed on transport failures, HTTP 5xx, and unexpected status codes
+        if isinstance(replayed_status, bool) or not isinstance(replayed_status, int) or replayed_status == 0:
+            err_detail = replayed_resp.get("error") if isinstance(replayed_resp, dict) else None
+            msg = f"INCONCLUSIVE: Transport error during replay ({err_detail})" if err_detail else "INCONCLUSIVE: Transport error or missing HTTP status"
+            return AuthorizationStatus.INCONCLUSIVE, [], 0.0, msg
+
+        if replayed_status >= 500:
+            return (
+                AuthorizationStatus.INCONCLUSIVE,
+                [],
+                0.0,
+                f"INCONCLUSIVE: Target returned server error HTTP {replayed_status}",
+            )
+
         if replayed_status in (401, 403):
             return AuthorizationStatus.ENFORCED, [], 0.0, f"Access blocked (HTTP {replayed_status})"
 
         if replayed_status == 404:
             return AuthorizationStatus.ENFORCED, [], 0.0, "Resource hidden / not found (HTTP 404)"
 
-        # Check for error dict
-        if "error" in replayed_resp:
+        if replayed_status >= 400:
+            return (
+                AuthorizationStatus.ANOMALY,
+                [],
+                0.0,
+                f"Unexpected client error HTTP {replayed_status}",
+            )
+
+        # Check for error dict on 2xx/other responses
+        if isinstance(replayed_resp, dict) and replayed_resp.get("error") is not None:
             err = replayed_resp.get("error")
-            code = replayed_resp.get("code")
-            if code in (401, 403, 404) or "detail" in str(err).lower():
+            code = replayed_resp.get("code") if replayed_resp.get("code") is not None else replayed_resp.get("status_code")
+            if isinstance(code, bool) or (code is not None and not isinstance(code, int)) or code == 0 or (isinstance(code, int) and code >= 500):
+                return (
+                    AuthorizationStatus.INCONCLUSIVE,
+                    [],
+                    0.0,
+                    f"INCONCLUSIVE: Error response during replay (code={code!r}): {err}",
+                )
+            if code in (401, 403, 404):
                 return AuthorizationStatus.ENFORCED, [], 0.0, "Access denied via error body"
+            if isinstance(code, int) and code >= 400:
+                return AuthorizationStatus.ANOMALY, [], 0.0, f"Unexpected error code HTTP {code}"
 
         # 3. Calculate structural key overlap
         owner_keys = StructuralDiffComparator._extract_keys(owner_resp)
@@ -163,7 +199,7 @@ class StructuralDiffComparator:
                 f"HTTP 200 returned with distinct response shape ({int(key_overlap * 100)}% overlap)",
             )
 
-        return AuthorizationStatus.ENFORCED, [], key_overlap, f"Status code {replayed_status}"
+        return AuthorizationStatus.ANOMALY, [], key_overlap, f"Unexpected HTTP status code {replayed_status}"
 
     @staticmethod
     def _extract_keys(obj: Any, prefix: str = "") -> Set[str]:
@@ -189,15 +225,14 @@ class AuthorizationMatrixRunner:
 
     @staticmethod
     def _action_succeeded(res: Any) -> bool:
-        """Return True iff share_resource/revoke_resource reported success without HTTP>=400/error."""
+        """Return True iff share_resource/revoke_resource/metadata call succeeded without error."""
         if res is True:
             return True
-        if not isinstance(res, dict) or res.get("error"):
+        if res is False or res is None or not isinstance(res, dict):
             return False
-        code = res.get("code")
-        if isinstance(code, int) and not isinstance(code, bool) and code >= 400:
+        if res.get("status") is False:
             return False
-        return True
+        return detect_transport_or_server_error(res, allowed_client_error_codes=()) is None
 
     @staticmethod
     def _resolve_uid(adapter: TargetAdapter, base_url: str, session: Optional[UserSession]) -> Optional[str]:
@@ -551,15 +586,25 @@ class AuthorizationMatrixRunner:
                     )
                 except Exception as exc:
                     owner_raw = {"error": str(exc), "code": 0}
-                if isinstance(owner_raw, dict) and "error" not in owner_raw:
+                if isinstance(owner_raw, dict) and owner_raw.get("error") is None:
                     owner_resp = owner_raw
-                    owner_status = owner_raw.get("code", 200)
+                    raw_owner_code = owner_raw.get("code") if owner_raw.get("code") is not None else owner_raw.get("status_code")
+                    owner_status = 200 if raw_owner_code is None else raw_owner_code
                 else:
                     # Malformed/non-dict owner responses cannot establish a usable baseline.
                     owner_resp = owner_raw if isinstance(owner_raw, dict) else {"error": "Malformed owner baseline response"}
-                    owner_status = owner_raw.get("code", 400) if isinstance(owner_raw, dict) else 0
+                    raw_owner_code = owner_raw.get("code") if isinstance(owner_raw, dict) else 0
+                    if raw_owner_code is None and isinstance(owner_raw, dict):
+                        raw_owner_code = owner_raw.get("status_code")
+                    owner_status = raw_owner_code if (isinstance(raw_owner_code, int) and not isinstance(raw_owner_code, bool)) else 0
 
-                if not isinstance(owner_status, int) or owner_status < 200 or owner_status >= 300 or "error" in owner_resp:
+                if (
+                    isinstance(owner_status, bool)
+                    or not isinstance(owner_status, int)
+                    or owner_status < 200
+                    or owner_status >= 300
+                    or owner_resp.get("error") is not None
+                ):
                     for role, _actor_session in replayed_actors:
                         grid_results.append(CellEvaluation(
                             op_id=op.op_id,
@@ -607,12 +652,14 @@ class AuthorizationMatrixRunner:
                         replayed_raw = {"error": str(exc), "code": 0}
                     if isinstance(replayed_raw, dict):
                         sim_resp = replayed_raw
-                        status_code = replayed_raw.get("code", 400 if "error" in replayed_raw else 200)
+                        raw_code = replayed_raw.get("code") if replayed_raw.get("code") is not None else replayed_raw.get("status_code")
+                        if raw_code is not None:
+                            status_code = raw_code if (isinstance(raw_code, int) and not isinstance(raw_code, bool)) else 0
+                        else:
+                            status_code = 0 if replayed_raw.get("error") is not None else 200
                     else:
                         sim_resp = {"response": replayed_raw}
-                        status_code = 200
-                    if not isinstance(status_code, int):
-                        status_code = 0
+                        status_code = 0 if replayed_raw is None else 200
                     auth_status, leaked, overlap, details = StructuralDiffComparator.evaluate(
                         owner_resp=owner_resp,
                         replayed_status=status_code,

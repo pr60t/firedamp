@@ -48,17 +48,27 @@ def detect_transport_or_server_error(
     """Return an error reason if raw_resp indicates a transport failure, HTTP 5xx, or unexpected HTTP >= 400."""
     if not isinstance(raw_resp, dict):
         return f"Malformed non-dict response ({type(raw_resp).__name__})"
-    code = raw_resp.get("code")
-    if isinstance(code, int) and not isinstance(code, bool):
-        if code == 0:
+    raw_code = raw_resp.get("code")
+    if raw_code is None:
+        raw_code = raw_resp.get("status_code")
+    if isinstance(raw_code, bool):
+        return f"Malformed boolean HTTP status code ({raw_code!r})"
+    if raw_code is not None and not isinstance(raw_code, int):
+        err_val = raw_resp.get("error")
+        if err_val is not None:
+            return f"Transport or client error (status={raw_code!r}): {err_val}"
+        return f"Malformed non-integer HTTP status code ({raw_code!r})"
+    if isinstance(raw_code, int):
+        if raw_code == 0:
             detail = raw_resp.get("error") or "Transport failure (code=0)"
             return f"Transport error: {detail}"
-        if code >= 500:
-            return f"Target returned server error HTTP {code}"
-        if allowed_client_error_codes is not None and code >= 400 and code not in allowed_client_error_codes:
-            return f"Target returned unexpected HTTP {code}"
-    if "error" in raw_resp and code is None:
-        return f"Transport or client error: {raw_resp.get('error')}"
+        if raw_code >= 500:
+            return f"Target returned server error HTTP {raw_code}"
+        if allowed_client_error_codes is not None and raw_code >= 400 and raw_code not in allowed_client_error_codes:
+            return f"Target returned unexpected HTTP {raw_code}"
+    err_val = raw_resp.get("error")
+    if err_val is not None and raw_code is None:
+        return f"Transport or client error: {err_val}"
     return None
 
 

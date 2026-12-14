@@ -77,33 +77,57 @@ runs:
     - name: Execute Firedamp Isolation Scan
       id: run-scan
       shell: bash
+      env:
+        INPUT_TARGET_URL: ${{ inputs.target-url }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_SCENARIO: ${{ inputs.scenario }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_VECTOR_DB: ${{ inputs.vector-db }}
+        INPUT_MULTITENANCY: ${{ inputs.multitenancy }}
+        INPUT_FAIL_ON_LEAK: ${{ inputs.fail-on-leak }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
       run: |
-        CMD="firedamp scan"
-        if [ -n "${{ inputs.target-url }}" ]; then
-          CMD="$CMD --target-url ${{ inputs.target-url }}"
+        ARGS=(scan)
+        if [ -n "$INPUT_TARGET_URL" ]; then
+          ARGS+=(--target-url "$INPUT_TARGET_URL")
         fi
-        CMD="$CMD --target ${{ inputs.target }}"
-        CMD="$CMD --suite ${{ inputs.suite }}"
-        CMD="$CMD --vector-db ${{ inputs.vector-db }}"
-        CMD="$CMD --multitenancy ${{ inputs.multitenancy }}"
+        ARGS+=(--target "$INPUT_TARGET" --suite "$INPUT_SUITE" --vector-db "$INPUT_VECTOR_DB" --multitenancy "$INPUT_MULTITENANCY")
 
-        if [ -n "${{ inputs.scenario }}" ]; then
-          CMD="$CMD --scenario ${{ inputs.scenario }}"
+        if [ -n "$INPUT_SCENARIO" ]; then
+          ARGS+=(--scenario "$INPUT_SCENARIO")
         fi
-        if [ -n "${{ inputs.policy }}" ]; then
-          CMD="$CMD --policy ${{ inputs.policy }}"
+        if [ -n "$INPUT_POLICY" ]; then
+          ARGS+=(--policy "$INPUT_POLICY")
         fi
-        if [ "${{ inputs.fail-on-leak }}" = "true" ]; then
-          CMD="$CMD --fail-on-leak"
+        if [ "$INPUT_FAIL_ON_LEAK" = "true" ]; then
+          ARGS+=(--fail-on-leak)
         fi
-        if [ "${{ inputs.dry-run }}" = "true" ]; then
-          CMD="$CMD --dry-run"
+        if [ "$INPUT_DRY_RUN" = "true" ]; then
+          ARGS+=(--dry-run)
         fi
-        if [ -n "${{ inputs.output }}" ]; then
-          CMD="$CMD --output ${{ inputs.output }} --format ${{ inputs.format }}"
+        if [ -n "$INPUT_OUTPUT" ]; then
+          ARGS+=(--output "$INPUT_OUTPUT" --format "$INPUT_FORMAT")
         fi
 
-        echo "Running: $CMD"
-        $CMD
-        echo "sarif-path=${{ inputs.output }}" >> $GITHUB_OUTPUT
+        echo "Running Firedamp CLI with ${#ARGS[@]} validated arguments..."
+        SCAN_EXIT=0
+        firedamp "${ARGS[@]}" || SCAN_EXIT=$?
+
+        INDEX_VALUE=""
+        if [ -n "$INPUT_OUTPUT" ] && [ -f "$INPUT_OUTPUT" ]; then
+          INDEX_VALUE=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], "r", encoding="utf-8")); v = d.get("firedamp_index") if isinstance(d, dict) and "firedamp_index" in d else (d["runs"][0].get("properties", {}).get("firedamp_index") if isinstance(d, dict) and isinstance(d.get("runs"), list) and d["runs"] else ""); print("" if v is None else v)' "$INPUT_OUTPUT" 2>/dev/null || true)
+        fi
+
+        INDEX_VALUE="${INDEX_VALUE//$'\r'/}"
+        INDEX_VALUE="${INDEX_VALUE//$'\n'/}"
+        SAFE_OUTPUT="${INPUT_OUTPUT//$'\r'/}"
+        SAFE_OUTPUT="${SAFE_OUTPUT//$'\n'/}"
+        {
+          echo "firedamp-index=$INDEX_VALUE"
+          echo "sarif-path=$SAFE_OUTPUT"
+        } >> "$GITHUB_OUTPUT"
+        exit "$SCAN_EXIT"
 

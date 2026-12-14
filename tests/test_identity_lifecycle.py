@@ -676,6 +676,41 @@ class TestCLISmokeAndOptions(unittest.TestCase):
         finally:
             shutil.rmtree(report_file.parent, ignore_errors=True)
 
+    def test_provision_identities_with_ex_member_rolls_back_on_charlie_failure(self):
+        """If Charlie creation fails after Alice and Bob succeed, Alice and Bob are rolled back cleanly."""
+        from core.identity import expected_exmember_username_for_run
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="firedamp-charlie-rollback-"))
+        try:
+            journal = IdentityJournal(base_dir=tmp_dir)
+            mgr = IdentityManager(journal=journal)
+            adapter = MockTargetAdapter()
+            run_id = "run-charlie-rollback"
+            charlie_uname = expected_exmember_username_for_run(run_id)
+            orig_create = adapter.provision_user
+
+            def fail_charlie_create(base_url, admin_token, username, password, role="user"):
+                if username == charlie_uname:
+                    return {"error": "Forbidden", "code": 403}
+                return orig_create(base_url, admin_token, username, password, role=role)
+
+            with patch.object(adapter, "provision_user", side_effect=fail_charlie_create):
+                with self.assertRaises(RuntimeError):
+                    mgr.provision_identities_with_ex_member(
+                        adapter=adapter,
+                        base_url="http://localhost:8080",
+                        admin_token="admin-tok-123",
+                        run_id=run_id,
+                        dry_run=False,
+                    )
+            self.assertEqual(len(adapter.users), 0)
+            self.assertEqual(len(adapter.deleted_users), 2)
+            entry = journal.read_journal(run_id)
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry["status"], "provisioning_failed")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

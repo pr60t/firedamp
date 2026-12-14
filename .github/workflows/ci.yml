@@ -70,6 +70,7 @@ jobs:
           cd /tmp/ci-sdist-extract/firedamp-*
           python -m unittest tests.test_installer_safety -v
           python -m unittest discover -s tests
+          python -m unittest discover -s tests/integration/openwebui_cve_2026_28788/simulations -v
 
       - name: Verify Clean Wheel Installation & CLI Smoke Tests
         run: |

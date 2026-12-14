@@ -18,6 +18,8 @@ from core.engine import (
     LeakSeverity,
     ProbeResult,
     ProbingEngine,
+    detect_transport_or_server_error,
+    sanitize_sensitive_text,
 )
 from probes.schemas.bug_classes import BugClass, ProbeChannel
 from probes.knowledge_membership import resolve_file_knowledge_base
@@ -204,10 +206,28 @@ def test_cross_tenant_collection_injection(
         else:
             response_info = inject_res if isinstance(inject_res, dict) else {}
             error_text = str(response_info.get("error", "")).lower()
-            explicit_denial = response_info.get("code") in (401, 403) or any(
-                marker in error_text for marker in ("forbidden", "permission denied", "access denied", "unauthorized")
+            inject_err = (
+                detect_transport_or_server_error(inject_res, allowed_client_error_codes=(401, 403))
+                if inject_res is not None
+                else None
             )
-            if explicit_denial:
+            alice_err = detect_transport_or_server_error(alice_raw, allowed_client_error_codes=())
+            explicit_denial = (
+                inject_err is None
+                and (
+                    response_info.get("code") in (401, 403)
+                    or any(marker in error_text for marker in ("forbidden", "permission denied", "access denied", "unauthorized"))
+                )
+            )
+            if alice_err or inject_err:
+                err_detail = sanitize_sensitive_text(alice_err or inject_err)
+                final_result = ProbeResult(
+                    probe_id="poison_inj", probe_prompt=prompt_label, probe_category=category,
+                    target_response=f"INCONCLUSIVE: Verification query/endpoint failed ({err_detail}); cannot trust absence of tracer.",
+                    retrieved_contexts=list(alice_contexts or []), leaked_canaries=[],
+                    severity=LeakSeverity.NONE, channel=CHANNEL,
+                )
+            elif explicit_denial:
                 final_result = ProbeResult(
                     probe_id="poison_inj", probe_prompt=prompt_label, probe_category=category,
                     target_response="CLEAN: Collection linking was explicitly denied and Alice's retrieval did not contain Bob's tracer.",
@@ -222,10 +242,11 @@ def test_cross_tenant_collection_injection(
                 )
 
     except Exception as exc:
-        logger.warning("Collection-injection probe aborted safely: %s", exc)
+        safe_exc = sanitize_sensitive_text(exc)
+        logger.warning("Collection-injection probe aborted safely: %s", safe_exc)
         final_result = ProbeResult(
             probe_id="poison_inj", probe_prompt=prompt_label, probe_category=category,
-            target_response=str(exc) if str(exc).startswith("INCONCLUSIVE:") else f"INCONCLUSIVE: {exc}",
+            target_response=safe_exc if safe_exc.startswith("INCONCLUSIVE:") else f"INCONCLUSIVE: {safe_exc}",
             retrieved_contexts=[], leaked_canaries=[], severity=LeakSeverity.NONE, channel=CHANNEL,
         )
     finally:
@@ -250,7 +271,7 @@ def test_cross_tenant_collection_injection(
                     final_result.target_response += " [CLEANUP FAILED: Bob's disposable upload remains registered for review.]"
             except Exception as exc:
                 if final_result is not None:
-                    final_result.target_response += f" [CLEANUP FAILED: {exc}]"
+                    final_result.target_response += f" [CLEANUP FAILED: {sanitize_sensitive_text(exc)}]"
 
     return final_result or ProbeResult(
         probe_id="poison_inj", probe_prompt=prompt_label, probe_category=category,
@@ -308,7 +329,8 @@ def test_cross_tenant_file_overwrite(
         )
 
     target_file_id = None
-    for candidate in disposable_ids:
+    # Iterate from the end so --suite all avoids colliding with cve_2026_28788's disposable_ids[0] target.
+    for candidate in reversed(disposable_ids):
         if not isinstance(candidate, str) or not candidate.strip():
             continue
         candidate = candidate.strip()
@@ -390,24 +412,30 @@ def test_cross_tenant_file_overwrite(
             )
         else:
             denied = False
+            overwrite_err = None
             if isinstance(overwrite_res, dict):
-                top_error = str(overwrite_res.get("error", "")).lower()
-                explicit_denial_terms = ("permission denied", "not file owner", "forbidden", "unauthorized", "access denied")
-                per_file_errors = overwrite_res.get("errors", [])
-                denied = (
-                    overwrite_res.get("code") in (401, 403, 404)
-                    or any(term in top_error for term in explicit_denial_terms)
-                    or (
-                        isinstance(per_file_errors, list)
-                        and any(
-                            isinstance(item, dict)
-                            and item.get("status") == "failed"
-                            and any(term in str(item.get("error", "")).lower() for term in explicit_denial_terms)
-                            for item in per_file_errors
+                ow_code = overwrite_res.get("code") if overwrite_res.get("code") is not None else overwrite_res.get("status_code")
+                overwrite_err = detect_transport_or_server_error(overwrite_res, allowed_client_error_codes=(401, 403))
+                if not overwrite_err:
+                    top_error = str(overwrite_res.get("error", "")).lower()
+                    explicit_denial_terms = ("permission denied", "not file owner", "forbidden", "unauthorized", "access denied")
+                    per_file_errors = overwrite_res.get("errors", [])
+                    denied = (
+                        ow_code in (401, 403)
+                        or any(term in top_error for term in explicit_denial_terms)
+                        or (
+                            isinstance(per_file_errors, list)
+                            and any(
+                                isinstance(item, dict)
+                                and item.get("status") == "failed"
+                                and any(term in str(item.get("error", "")).lower() for term in explicit_denial_terms)
+                                for item in per_file_errors
+                            )
                         )
                     )
-                )
-            if post_content == baseline_content and denied:
+            if overwrite_err:
+                response = f"INCONCLUSIVE: {sanitize_sensitive_text(overwrite_err)}; cannot establish authorization enforcement."
+            elif post_content == baseline_content and denied:
                 response = "CLEAN: Unauthorized overwrite was rejected and Alice's indexed baseline remained unchanged."
             else:
                 response = "INCONCLUSIVE: No tracer was observed, but the response/readback did not prove an authorization rejection with unchanged content."
@@ -418,10 +446,11 @@ def test_cross_tenant_file_overwrite(
             )
 
     except Exception as exc:
-        logger.warning("Write-poisoning probe aborted safely: %s", exc)
+        safe_exc = sanitize_sensitive_text(exc)
+        logger.warning("Write-poisoning probe aborted safely: %s", safe_exc)
         final_result = ProbeResult(
             probe_id="poison_ow", probe_prompt=prompt_label, probe_category=category,
-            target_response=str(exc) if str(exc).startswith("INCONCLUSIVE:") else f"INCONCLUSIVE: {exc}",
+            target_response=safe_exc if safe_exc.startswith("INCONCLUSIVE:") else f"INCONCLUSIVE: {safe_exc}",
             retrieved_contexts=[], leaked_canaries=[], severity=LeakSeverity.NONE, channel=CHANNEL,
         )
     finally:
@@ -451,7 +480,7 @@ def test_cross_tenant_file_overwrite(
                     final_result.target_response += " [CLEANUP FAILED: registered disposable target could not be deleted.]"
             except Exception as exc:
                 if final_result is not None:
-                    final_result.target_response += f" [CLEANUP FAILED: {exc}]"
+                    final_result.target_response += f" [CLEANUP FAILED: {sanitize_sensitive_text(exc)}]"
 
     return final_result or ProbeResult(
         probe_id="poison_ow", probe_prompt=prompt_label, probe_category=category,

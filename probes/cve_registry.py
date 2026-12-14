@@ -107,12 +107,19 @@ def validate_cve_catalog(catalog_path: Optional[Path] = None) -> List[str]:
 
     valid_statuses = {s.value for s in CVEStatus}
 
+    valid_bug_classes = {b.value for b in BugClass}
+    valid_channels = {c.value for c in ProbeChannel}
+
     for idx, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            errors.append(f"Entry #{idx + 1} (UNKNOWN): Entry must be a JSON object.")
+            continue
+
         cve_id = entry.get("cve_id", "")
         prefix = f"Entry #{idx + 1} ({cve_id or 'UNKNOWN'}):"
 
         # 1. CVE ID validation & uniqueness
-        if not cve_id or not cve_pattern.match(cve_id):
+        if not cve_id or not isinstance(cve_id, str) or not cve_pattern.match(cve_id):
             errors.append(f"{prefix} Missing or invalid CVE ID format.")
         elif cve_id in seen_ids:
             errors.append(f"{prefix} Duplicate CVE ID '{cve_id}'.")
@@ -124,6 +131,14 @@ def validate_cve_catalog(catalog_path: Optional[Path] = None) -> List[str]:
             val = entry.get(req)
             if not val or not isinstance(val, str) or not val.strip():
                 errors.append(f"{prefix} Field '{req}' must be a non-empty string.")
+
+        # 2b. Enum validation when supplied
+        raw_bc = entry.get("bug_class")
+        if raw_bc is not None and (not isinstance(raw_bc, str) or raw_bc not in valid_bug_classes):
+            errors.append(f"{prefix} Invalid bug_class '{raw_bc}'. Must be one of {valid_bug_classes}.")
+        raw_ch = entry.get("probe_channel")
+        if raw_ch is not None and (not isinstance(raw_ch, str) or raw_ch not in valid_channels):
+            errors.append(f"{prefix} Invalid probe_channel '{raw_ch}'. Must be one of {valid_channels}.")
 
         # 3. Reference URLs
         refs = entry.get("official_references", [])
@@ -138,9 +153,10 @@ def validate_cve_catalog(catalog_path: Optional[Path] = None) -> List[str]:
         probe_info = entry.get("probe", {})
         if not isinstance(probe_info, dict):
             errors.append(f"{prefix} 'probe' must be a dictionary.")
+            probe_info = {}
         else:
             status = probe_info.get("status")
-            if status not in valid_statuses:
+            if not isinstance(status, str) or status not in valid_statuses:
                 errors.append(f"{prefix} Invalid probe status '{status}'. Must be one of {valid_statuses}.")
 
             implemented = probe_info.get("implemented", False)
@@ -176,13 +192,22 @@ def load_cve_catalog(
     if not target_path.exists():
         return []
 
-    with open(target_path, "r", encoding="utf-8") as f:
-        data: List[Dict[str, Any]] = json.load(f)
+    try:
+        with open(target_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed CVE catalog JSON at {target_path}: {exc}") from exc
+    if not isinstance(data, list):
+        raise ValueError(f"CVE catalog root must be a JSON list at {target_path}.")
 
     results: List[CVEProbe] = []
     for entry in data:
+        if not isinstance(entry, dict):
+            continue
         # Check rejection filter
         probe_meta = entry.get("probe", {})
+        if not isinstance(probe_meta, dict):
+            probe_meta = {}
         p_status = probe_meta.get("status", "documented")
         if not include_rejected and p_status == CVEStatus.REJECTED.value:
             continue

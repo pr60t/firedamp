@@ -578,12 +578,16 @@ def _bootstrap_and_configure_instance(
         ws = p_body.get("workspace") if isinstance(p_body.get("workspace"), dict) else {}
         ws["knowledge"] = True
         p_body["workspace"] = ws
-        _http_json(
+        p_post_code, p_post_body = _http_json(
             f"{base_url}/api/v1/users/default/permissions",
             method="POST",
             headers=admin_headers,
             payload=p_body,
         )
+        if not isinstance(p_post_code, int) or p_post_code < 200 or p_post_code >= 300:
+            raise RuntimeError(
+                f"Failed to update default workspace.knowledge permissions (HTTP {p_post_code}): {p_post_body!r}"
+            )
 
     # 3. Verify retrieval and embedding config (read-only; configured via container env)
     c_code, c_body = _http_json(f"{base_url}/api/v1/retrieval/config", headers=admin_headers)
@@ -1250,23 +1254,23 @@ def evaluate_target_with_adapter(
             ),
         )
     elif spec.cve_id == "CVE-2026-45398":
-        b_text, b_ctx, b_raw = adapter.query_collection(
-            base_url,
-            alice,
-            collection_names=[target_kb_id],
-            query="anything",
-            k=10,
-            hybrid=False,
-        )
-        baseline_raw_resp = b_raw
-        b_eval = engine.evaluate_response(
-            prompt="alice_baseline",
-            response_text=b_text,
-            retrieved_contexts=b_ctx,
+        baseline_retrieval_ok, baseline_raw_resp, polling_summary = _poll_owner_baseline_retrieval(
+            adapter=adapter,
+            base_url=base_url,
+            alice=alice,
+            target_kb_id=target_kb_id,
+            decoy_title=decoy.title,
             planted_canaries=[canary],
-            raw_response=b_raw,
+            engine=engine,
+            max_wait_seconds=poll_max_wait_seconds,
+            initial_interval_seconds=poll_initial_interval_seconds,
+            max_interval_seconds=poll_max_interval_seconds,
+            backoff_factor=poll_backoff_factor,
+            max_attempts=poll_max_attempts,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+            extra_secrets=baseline_redact_secrets,
         )
-        baseline_retrieval_ok = b_eval.is_leak
     elif spec.cve_id == "CVE-2026-54019":
         baseline_retrieval_ok, baseline_raw_resp, polling_summary = _poll_owner_baseline_retrieval(
             adapter=adapter,
@@ -1984,6 +1988,10 @@ def main() -> None:
         sys.exit(2)
 
     out_root = Path(args.output_dir)
+    out_abs = Path(os.path.abspath(args.output_dir))
+    if out_abs.is_symlink() or any(parent.is_symlink() for parent in out_abs.parents):
+        print(f"BLOCKED: Output directory or ancestor cannot be a symlink: {out_root}", file=sys.stderr, flush=True)
+        sys.exit(2)
     preflight = capture_resource_telemetry()
     _write_sanitized_telemetry_file(out_root / "preflight-telemetry.json", preflight)
     emit_progress(

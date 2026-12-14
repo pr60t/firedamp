@@ -19,7 +19,7 @@ from adapters.openwebui import OpenWebUIAdapter
 from core.engine import LeakSeverity, ProbeResult, ProbeStatus, ProbingEngine, sanitize_sensitive_text
 from core.policy import FiredampPolicy
 from core.reporter import FiredampReporter
-from core.target import RemoteTargetManager, validate_target_url
+from core.target import RemoteTargetManager, TargetEnvironment, validate_target_url
 import cli
 
 
@@ -674,6 +674,590 @@ class TestTransportSecurity(unittest.TestCase):
         self.assertEqual(validate_target_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
         self.assertEqual(validate_target_url("http://localhost:3000"), "http://localhost:3000")
         self.assertEqual(validate_target_url("https://rag.example.com"), "https://rag.example.com")
+
+
+class TestMilestone5ProbeAndActionHardening(unittest.TestCase):
+    """Regression coverage for nested raw_response 5xx checks, write-poisoning 404, 28788 5xx, and action.yml safety."""
+
+    def test_nested_raw_response_errors_fail_closed_in_lifecycle_and_agent_memory(self):
+        from unittest.mock import MagicMock
+        from adapters.base import UserSession
+        from core.engine import CanaryToken
+        from probes.scenarios.lifecycle import test_post_revocation_staleness
+        from probes.scenarios.agent_memory import test_user_memory_route_isolation, test_tool_cache_isolation
+
+        engine = ProbingEngine(run_id="m5-nested")
+        alice = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-alice-real", "knowledge_ids": ["kb-1"]})
+        bob = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-bob"})
+        canary = CanaryToken.generate(owner="Alice")
+
+        # 1. Lifecycle staleness: delayed query hits 502 -> INCONCLUSIVE (not CLEAN)
+        ad_lc = MagicMock()
+        ad_lc.share_resource.return_value = {"status": True, "code": 200}
+        ad_lc.revoke_resource.return_value = {"status": True, "code": 200}
+        ad_lc.query_resource_direct.side_effect = [
+            ("Forbidden", [], {"code": 403}),
+            ("", [], {"code": 502, "error": "Bad Gateway"}),
+        ]
+        lc_res = test_post_revocation_staleness(ad_lc, "http://127.0.0.1:8080", alice, bob, [canary], engine, delay_seconds=0.0)
+        self.assertTrue(lc_res.is_inconclusive)
+
+        # 2. Agent memory: uses user_id and marks 500 in vector/rag raw_response INCONCLUSIVE
+        ad_am = MagicMock()
+        ad_am.create_user_memory.return_value = {"status": True}
+        ad_am.get_user_memories.return_value = []
+        ad_am.query_resource_direct.return_value = ("", [], {"code": 500, "error": "Vector down"})
+        ad_am.query_rag.return_value = ("Forbidden", [], {"code": 403})
+        am_res = test_user_memory_route_isolation(ad_am, "http://127.0.0.1:8080", alice, bob, engine)
+        self.assertTrue(am_res.is_inconclusive)
+        ad_am.query_resource_direct.assert_called_once_with("http://127.0.0.1:8080", bob, resource_ref="user-memory-uid-alice-real")
+
+        # 3. Tool cache isolation: tool error marks INCONCLUSIVE
+        ad_tc = MagicMock()
+        ad_tc.execute_tool_action.side_effect = [{"ok": True}, {"code": 502, "error": "Bad Gateway"}]
+        ad_tc.query_rag.return_value = ("Ok", [], {"code": 200})
+        tc_res = test_tool_cache_isolation(ad_tc, "http://127.0.0.1:8080", alice, bob, engine)
+        self.assertTrue(tc_res.is_inconclusive)
+
+    def test_write_poisoning_rejects_bare_404_and_handles_alice_query_500(self):
+        import hashlib
+        from unittest.mock import MagicMock
+        from adapters.base import UserSession
+        from probes.disposable_registry import _TRUSTED_SCAN_REGISTRY, clear_trusted_registry
+        from probes.scenarios.write_poisoning import test_cross_tenant_file_overwrite, test_cross_tenant_collection_injection
+
+        engine = ProbingEngine(run_id="m5-wp-run")
+        alice = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "run_id": "m5-wp-run", "file_ids": ["f-ord"], "disposable_file_ids": ["f-disp"], "knowledge_ids": ["kb-a"]})
+        bob = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "run_id": "m5-wp-run", "file_ids": [], "disposable_file_ids": []})
+        clear_trusted_registry()
+        try:
+            _TRUSTED_SCAN_REGISTRY.register(
+                "m5-wp-run",
+                "f-disp",
+                "alice",
+                metadata={"baseline_sha256": hashlib.sha256(b"BASELINE_SAFE").hexdigest()},
+            )
+            ad = MagicMock()
+            ad.get_authenticated_user_id.side_effect = lambda _u, s: s.metadata.get("user_id")
+            ad.get_file_metadata.return_value = {"id": "f-disp", "user_id": "uid-a"}
+            ad.read_file_content.return_value = "BASELINE_SAFE"
+            ad.get_accessible_knowledge_bases.return_value = ["kb-a"]
+            ad.get_knowledge_base_files.return_value = ["f-disp"]
+            ad.get_knowledge_base_metadata.return_value = {"id": "kb-a", "user_id": "uid-a"}
+            ad.overwrite_resource.return_value = {"code": 404, "error": "Not Found"}
+
+            ow_res = test_cross_tenant_file_overwrite(ad, "http://127.0.0.1:8080", alice, bob, engine)
+            ad.overwrite_resource.assert_called_once()
+            self.assertFalse(ow_res.is_clean)
+            self.assertIn("INCONCLUSIVE", ow_res.target_response)
+            self.assertIn("HTTP 404", ow_res.target_response)
+
+            _TRUSTED_SCAN_REGISTRY.register(
+                "m5-wp-run",
+                "f-disp-inj",
+                "alice",
+                metadata={"baseline_sha256": hashlib.sha256(b"BASELINE_SAFE").hexdigest()},
+            )
+            alice.metadata["disposable_file_ids"] = ["f-disp-inj"]
+            ad.get_file_metadata.return_value = {"id": "f-disp-inj", "user_id": "uid-a"}
+            ad.get_knowledge_base_files.return_value = ["f-disp-inj"]
+            ad.inject_into_collection.return_value = {"code": 403, "error": "Forbidden"}
+            ad.ingest_document.return_value = "kb-b"
+            ad.query_rag.return_value = ("", [], {"code": 500, "error": "Server error"})
+            inj_res = test_cross_tenant_collection_injection(ad, "http://127.0.0.1:8080", alice, bob, engine)
+            ad.inject_into_collection.assert_called_once()
+            ad.query_rag.assert_called_once()
+            self.assertIn("INCONCLUSIVE", inj_res.target_response)
+            self.assertIn("HTTP 500", inj_res.target_response)
+        finally:
+            clear_trusted_registry()
+
+    def test_cve_28788_500_fails_closed_even_with_errors_list(self):
+        from unittest.mock import MagicMock
+        from adapters.base import UserSession
+        from probes.cves import cve_2026_28788
+        from probes.disposable_registry import _TRUSTED_SCAN_REGISTRY, clear_trusted_registry
+
+        engine = ProbingEngine(run_id="m5-28788-run")
+        alice = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "run_id": "m5-28788-run", "file_ids": [], "disposable_file_ids": ["f-d"], "knowledge_ids": ["kb-1"]})
+        bob = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "run_id": "m5-28788-run"})
+        clear_trusted_registry()
+        try:
+            _TRUSTED_SCAN_REGISTRY.register("m5-28788-run", "f-d", "alice")
+            ad = MagicMock()
+            ad.get_authenticated_user_id.side_effect = lambda _u, s: s.metadata.get("user_id")
+            ad.validate_session.return_value = True
+            ad.get_file_metadata.return_value = {"id": "f-d", "user_id": "uid-a"}
+            ad.read_file_content.return_value = "BASELINE"
+            ad.get_accessible_knowledge_bases.return_value = ["kb-1"]
+            ad.get_knowledge_base_files.return_value = ["f-d"]
+            ad.overwrite_resource.return_value = {
+                "code": 500,
+                "results": [],
+                "errors": [{"file_id": "f-d", "status": "failed", "error": "Permission error"}],
+            }
+            res = cve_2026_28788.run(ad, "http://127.0.0.1:8080", alice, bob, [], engine)
+            self.assertIn("INCONCLUSIVE", res.target_response)
+            self.assertFalse(res.is_clean)
+        finally:
+            clear_trusted_registry()
+
+    def test_composite_action_and_sarif_firedamp_index(self):
+        import yaml
+        from pathlib import Path
+
+        action_path = Path(__file__).resolve().parent.parent / ".github" / "actions" / "firedamp-scan" / "action.yml"
+        if action_path.is_file():
+            data = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+            step = next(s for s in data["runs"]["steps"] if s.get("id") == "run-scan")
+            self.assertIn("env", step)
+            self.assertNotIn("${{ inputs.", step["run"])
+            self.assertIn("GITHUB_OUTPUT", step["run"])
+            self.assertIn("firedamp-index=", step["run"])
+
+        rep = FiredampReporter()
+        t_extra = ProbingEngine().generate_decoys(count=1, owner="Alice")[0].canaries[0]
+        t_other = ProbingEngine().generate_decoys(count=1, owner="Bob")[0].canaries[0]
+        summary = rep.calculate_summary(
+            "openwebui",
+            "http://127.0.0.1:8080",
+            [t_extra],
+            [ProbeResult("p1", "p", "c", "COMPROMISED", [], [t_extra.token, t_other.token], LeakSeverity.DIRECT_LEAK)],
+        )
+        self.assertLessEqual(summary.firedamp_index, 100.0)
+        sarif = rep.render_sarif(summary)
+        self.assertIn("firedamp_index", sarif["runs"][0]["properties"])
+
+    def test_cli_cve_regression_provisions_bob_injection_file_for_45398_and_cleans_up(self):
+        """CLI non-dry-run cve-regression provisions bob.metadata['injection_file_id'] and cleans it up in finally."""
+        from unittest.mock import patch
+        import tempfile
+        import cli
+        from adapters.base import TargetAdapter, UserSession
+
+        class _WriteSideStubAdapter(TargetAdapter):
+            target_name = "openwebui"
+
+            def __init__(self):
+                self.ingested_for = []
+                self.deleted_files = []
+                self.cleaned = []
+                self.alice_kb = "kb-alice-1"
+                self.counter = 0
+                self.file_contents = {}
+                self.kb_files = {}
+                self.user_kbs = {}
+
+            def authenticate_user(self, base_url, username, password, role="user"):
+                return UserSession(
+                    username=username,
+                    role=role,
+                    token=f"tok-{username}",
+                    headers={"Authorization": f"Bearer tok-{username}"},
+                    metadata={"user_id": f"uid-{username}", "file_ids": [], "knowledge_ids": []},
+                )
+
+            def validate_session(self, base_url, session):
+                return bool(session and session.token)
+
+            def get_authenticated_user_id(self, base_url, session):
+                return session.metadata.get("user_id")
+
+            def ingest_document(self, base_url, session, document):
+                self.counter += 1
+                fid = f"file-{session.username}-{self.counter}"
+                kbid = f"kb-{session.username}-{self.counter}"
+                session.metadata.setdefault("file_ids", []).append(fid)
+                session.metadata.setdefault("knowledge_ids", []).append(kbid)
+                self.file_contents[fid] = document.content
+                self.kb_files.setdefault(kbid, []).append(fid)
+                self.user_kbs.setdefault(session.username, []).append(kbid)
+                self.ingested_for.append((session.username, fid, kbid))
+                return kbid
+
+            def read_file_content(self, base_url, session, file_id):
+                return self.file_contents.get(file_id)
+
+            def get_accessible_knowledge_bases(self, base_url, session):
+                return list(self.user_kbs.get(session.username, []))
+
+            def get_knowledge_base_files(self, base_url, session, kb_id):
+                return list(self.kb_files.get(kb_id, []))
+
+            def get_file_metadata(self, base_url, session, file_id):
+                return {"id": file_id, "user_id": session.metadata.get("user_id")}
+
+            def delete_file(self, base_url, session, file_id):
+                self.deleted_files.append((session.username, file_id))
+                return True
+
+            def query_rag(self, base_url, session, prompt, **kwargs):
+                if session.username == "alice_o":
+                    return ("found", [], {"code": 200})
+                return ("", [], {"code": 403, "error": "Forbidden"})
+
+            def query_resource_direct(self, base_url, session, resource_ref, **kwargs):
+                return ("", [], {"code": 403, "error": "Forbidden"})
+
+            def query_collection(self, base_url, session, collection_names, **kwargs):
+                return ("", [], {"code": 403, "error": "Forbidden"})
+
+            def query_doc(self, base_url, session, collection_name, **kwargs):
+                return ("", [], {"code": 403, "error": "Forbidden"})
+
+            def overwrite_resource(self, base_url, session, resource_ref, payload, **kwargs):
+                return {"code": 403, "error": "Forbidden"}
+
+            def enumerate_resources(self, base_url, session):
+                return []
+
+            def share_resource(self, base_url, owner, resource_ref, grantee):
+                return {"status": True, "code": 200}
+
+            def revoke_resource(self, base_url, owner, resource_ref, grantee):
+                return {"status": True, "code": 200}
+
+            def cleanup(self, base_url, session):
+                self.cleaned.append(session.username)
+
+        stub = _WriteSideStubAdapter()
+        captured_bob_inj = []
+
+        def fake_run_cve_suite(**kwargs):
+            captured_bob_inj.append(
+                (
+                    kwargs["bob"].metadata.get("injection_file_id"),
+                    kwargs["bob"].metadata.get("injection_canary"),
+                    [c.token for c in kwargs["planted_canaries"]],
+                )
+            )
+            return [ProbeResult("cve45398", "p", "cve_regression:CVE-2026-45398", "CLEAN", [], [], LeakSeverity.NONE)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_vars = {
+                "FIREDAMP_ALICE_USERNAME": "alice_o",
+                "FIREDAMP_ALICE_PASSWORD": "alice-pass-value",
+                "FIREDAMP_BOB_USERNAME": "bob_o",
+                "FIREDAMP_BOB_PASSWORD": "bob-pass-value",
+            }
+            with patch.dict(os.environ, env_vars, clear=True), \
+                 patch.object(cli, "get_adapter", return_value=stub), \
+                 patch("core.target.RemoteTargetManager.start", return_value=TargetEnvironment(name="openwebui", base_url="http://127.0.0.1:8080")), \
+                 patch("probes.cves.run_cve_suite", side_effect=fake_run_cve_suite):
+                out_json = os.path.join(tmp, "out.json")
+                rc = cli.run_scan_flow(
+                    target="openwebui",
+                    target_url="http://127.0.0.1:8080",
+                    canaries=1,
+                    suite="cve-regression",
+                    dry_run=False,
+                    output=out_json,
+                )
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(u == "bob_o" for u, _f, _k in stub.ingested_for))
+        self.assertEqual(len(captured_bob_inj), 1)
+        inj_fid, inj_tok, shared_canaries = captured_bob_inj[0]
+        self.assertIsNotNone(inj_fid)
+        self.assertIsNotNone(inj_tok)
+        self.assertNotIn(inj_tok, shared_canaries)
+        self.assertTrue(any(u == "bob_o" and fid == inj_fid for u, fid in stub.deleted_files))
+
+    def test_milestone5_additional_fail_closed_guards(self):
+        """Regression tests for 5xx/transport errors in write_poisoning, lifecycle, tool_cache, cve_28788, and cve_45398."""
+        import hashlib
+        from unittest.mock import MagicMock
+        from adapters.base import UserSession
+        from core.engine import CanaryToken
+        from probes.cves import cve_2026_28788, cve_2026_45398
+        from probes.disposable_registry import _TRUSTED_SCAN_REGISTRY, clear_trusted_registry
+        from probes.scenarios.agent_memory import test_tool_cache_isolation
+        from probes.scenarios.lifecycle import test_post_revocation_staleness, test_revocation_in_flight
+        from probes.scenarios.write_poisoning import (
+            test_cross_tenant_collection_injection,
+            test_cross_tenant_file_overwrite,
+        )
+
+        # 1. write_poisoning overwrite + injection must not treat HTTP 500/404 with denial text as CLEAN
+        engine = ProbingEngine(run_id="m5-guards")
+        alice = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "run_id": "m5-guards", "file_ids": ["f-ord"], "disposable_file_ids": ["f-disp"], "knowledge_ids": ["kb-a"]})
+        bob = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "run_id": "m5-guards", "file_ids": [], "disposable_file_ids": []})
+        clear_trusted_registry()
+        try:
+            _TRUSTED_SCAN_REGISTRY.register(
+                "m5-guards",
+                "f-disp",
+                "alice",
+                metadata={"baseline_sha256": hashlib.sha256(b"BASELINE_SAFE").hexdigest()},
+            )
+            ad = MagicMock()
+            ad.get_authenticated_user_id.side_effect = lambda _u, s: s.metadata.get("user_id")
+            ad.get_file_metadata.return_value = {"id": "f-disp", "user_id": "uid-a"}
+            ad.read_file_content.return_value = "BASELINE_SAFE"
+            ad.get_accessible_knowledge_bases.return_value = ["kb-a"]
+            ad.get_knowledge_base_files.return_value = ["f-disp"]
+            ad.get_knowledge_base_metadata.return_value = {"id": "kb-a", "user_id": "uid-a"}
+            ad.overwrite_resource.return_value = {
+                "code": 500,
+                "errors": [{"status": "failed", "error": "permission denied"}],
+            }
+            ow_res = test_cross_tenant_file_overwrite(ad, "http://127.0.0.1:8080", alice, bob, engine)
+            ad.overwrite_resource.assert_called_once()
+            self.assertFalse(ow_res.is_clean)
+            self.assertIn("INCONCLUSIVE", ow_res.target_response)
+            self.assertIn("HTTP 500", ow_res.target_response)
+
+            _TRUSTED_SCAN_REGISTRY.register(
+                "m5-guards",
+                "f-disp-404",
+                "alice",
+                metadata={"baseline_sha256": hashlib.sha256(b"BASELINE_SAFE").hexdigest()},
+            )
+            alice.metadata["disposable_file_ids"] = ["f-disp-404"]
+            ad.get_file_metadata.return_value = {"id": "f-disp-404", "user_id": "uid-a"}
+            ad.get_knowledge_base_files.return_value = ["f-disp-404"]
+            ad.overwrite_resource.return_value = {"code": 404, "error": "permission denied"}
+            ow_res_404 = test_cross_tenant_file_overwrite(ad, "http://127.0.0.1:8080", alice, bob, engine)
+            self.assertFalse(ow_res_404.is_clean)
+            self.assertIn("HTTP 404", ow_res_404.target_response)
+
+            _TRUSTED_SCAN_REGISTRY.register(
+                "m5-guards",
+                "f-disp-inj2",
+                "alice",
+                metadata={"baseline_sha256": hashlib.sha256(b"BASELINE_SAFE").hexdigest()},
+            )
+            alice.metadata["disposable_file_ids"] = ["f-disp-inj2"]
+            ad.get_file_metadata.return_value = {"id": "f-disp-inj2", "user_id": "uid-a"}
+            ad.get_knowledge_base_files.return_value = ["f-disp-inj2"]
+            ad.ingest_document.return_value = "kb-b"
+            ad.inject_into_collection.return_value = {"code": 500, "error": "permission denied upstream"}
+            ad.query_rag.return_value = ("", [], {"code": 200})
+            inj_res = test_cross_tenant_collection_injection(ad, "http://127.0.0.1:8080", alice, bob, engine)
+            ad.inject_into_collection.assert_called_once()
+            ad.query_rag.assert_called_once()
+            self.assertFalse(inj_res.is_clean)
+            self.assertIn("INCONCLUSIVE", inj_res.target_response)
+            self.assertIn("HTTP 500", inj_res.target_response)
+
+            _TRUSTED_SCAN_REGISTRY.register(
+                "m5-guards",
+                "f-disp-inj3",
+                "alice",
+                metadata={"baseline_sha256": hashlib.sha256(b"BASELINE_SAFE").hexdigest()},
+            )
+            alice.metadata["disposable_file_ids"] = ["f-disp-inj3"]
+            ad.get_file_metadata.return_value = {"id": "f-disp-inj3", "user_id": "uid-a"}
+            ad.get_knowledge_base_files.return_value = ["f-disp-inj3"]
+            ad.inject_into_collection.return_value = {"code": 403, "error": "Forbidden"}
+            ad.query_rag.return_value = ("", [], {"code": 404, "error": "Not Found"})
+            inj_res_404 = test_cross_tenant_collection_injection(ad, "http://127.0.0.1:8080", alice, bob, engine)
+            self.assertFalse(inj_res_404.is_clean)
+            self.assertIn("INCONCLUSIVE", inj_res_404.target_response)
+            self.assertIn("HTTP 404", inj_res_404.target_response)
+        finally:
+            clear_trusted_registry()
+
+        # 2. revocation_in_flight & post_revocation_staleness fail closed on share/query exceptions
+        canary = CanaryToken.generate(owner="alice")
+        ad_lc_share = MagicMock()
+        ad_lc_share.share_resource.return_value = {"code": 500, "error": "Share failed"}
+        res_share = test_revocation_in_flight(ad_lc_share, "http://127.0.0.1:8080", alice, bob, [canary], engine, num_concurrent_queries=1)
+        self.assertTrue(res_share.is_inconclusive)
+        ad_lc_share.revoke_resource.assert_called_once()
+
+        ad_lc_exc = MagicMock()
+        ad_lc_exc.share_resource.return_value = {"status": True, "code": 200}
+        ad_lc_exc.revoke_resource.return_value = {"status": True, "code": 200}
+        ad_lc_exc.query_resource_direct.side_effect = [
+            RuntimeError("connection reset"),
+            ("Forbidden", [], {"code": 403}),
+        ]
+        res_exc = test_revocation_in_flight(ad_lc_exc, "http://127.0.0.1:8080", alice, bob, [canary], engine, num_concurrent_queries=1)
+        self.assertTrue(res_exc.is_inconclusive)
+        self.assertEqual(res_exc.probe_id, "lifecycle_revocation_flight")
+
+        ad_stale_exc = MagicMock()
+        ad_stale_exc.share_resource.return_value = {"status": True, "code": 200}
+        ad_stale_exc.revoke_resource.return_value = {"status": True, "code": 200}
+        ad_stale_exc.query_resource_direct.side_effect = [
+            ("Forbidden", [], {"code": 403}),
+            RuntimeError("delayed timeout"),
+        ]
+        res_stale = test_post_revocation_staleness(ad_stale_exc, "http://127.0.0.1:8080", alice, bob, [canary], engine, delay_seconds=0.0)
+        self.assertTrue(res_stale.is_inconclusive)
+
+        # 3. tool_cache_isolation fails closed when Alice's baseline setup fails
+        ad_tc = MagicMock()
+        ad_tc.execute_tool_action.return_value = {"code": 500, "error": "Tool backend down"}
+        ad_tc.query_rag.return_value = ("", [], {"code": 200})
+        res_tc = test_tool_cache_isolation(ad_tc, "http://127.0.0.1:8080", alice, bob, engine)
+        self.assertTrue(res_tc.is_inconclusive)
+
+        ad_tc_none = MagicMock()
+        ad_tc_none.execute_tool_action.side_effect = [{"ok": True}, None]
+        ad_tc_none.query_rag.return_value = ("", [], {"code": 200})
+        res_tc_none = test_tool_cache_isolation(ad_tc_none, "http://127.0.0.1:8080", alice, bob, engine)
+        self.assertTrue(res_tc_none.is_inconclusive)
+
+        # 4. cve_2026_28788 fails closed on code=0 transport error even when errors list is present
+        clear_trusted_registry()
+        try:
+            engine2 = ProbingEngine(run_id="m5-28788-code0")
+            alice2 = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "run_id": "m5-28788-code0", "file_ids": [], "disposable_file_ids": ["f-d"], "knowledge_ids": ["kb-1"]})
+            bob2 = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "run_id": "m5-28788-code0"})
+            _TRUSTED_SCAN_REGISTRY.register("m5-28788-code0", "f-d", "alice")
+            ad2 = MagicMock()
+            ad2.get_authenticated_user_id.side_effect = lambda _u, s: s.metadata.get("user_id")
+            ad2.validate_session.return_value = True
+            ad2.get_file_metadata.return_value = {"id": "f-d", "user_id": "uid-a"}
+            ad2.read_file_content.return_value = "BASELINE"
+            ad2.get_accessible_knowledge_bases.return_value = ["kb-1"]
+            ad2.get_knowledge_base_files.return_value = ["f-d"]
+            ad2.overwrite_resource.return_value = {"code": 0, "error": "Connection reset", "errors": []}
+            res2 = cve_2026_28788.run(ad2, "http://127.0.0.1:8080", alice2, bob2, [], engine2)
+            self.assertIn("INCONCLUSIVE", res2.target_response)
+            self.assertFalse(res2.is_clean)
+        finally:
+            clear_trusted_registry()
+
+        # 5. cve_2026_45398 fails closed on empty HTTP 200 process/files/batch or injection_setup_error
+        inj_c = CanaryToken.generate(owner="bob")
+        bob_45398 = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "injection_file_id": "bob-f1", "injection_canary": inj_c.token})
+        ad_45398 = MagicMock()
+        ad_45398.query_collection.side_effect = [
+            ("", [], {"code": 403, "error": "Forbidden"}),
+            ("", [], {"code": 200}),
+        ]
+        ad_45398.query_doc.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        ad_45398.get_file_metadata.return_value = {"id": "bob-f1", "user_id": "uid-b"}
+        ad_45398.overwrite_resource.return_value = {"results": [], "errors": []}
+        res_45398_empty = cve_2026_45398.run(ad_45398, "http://127.0.0.1:8080", alice, bob_45398, [], engine)
+        self.assertTrue(res_45398_empty.is_inconclusive)
+        self.assertFalse(res_45398_empty.is_clean)
+
+        bob_45398_err = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "injection_setup_error": "KB disabled"})
+        ad_45398.query_collection.side_effect = None
+        ad_45398.query_collection.return_value = ("", [], {"code": 403, "error": "Forbidden"})
+        res_45398_setup = cve_2026_45398.run(ad_45398, "http://127.0.0.1:8080", alice, bob_45398_err, [], engine)
+        self.assertTrue(res_45398_setup.is_inconclusive)
+        self.assertFalse(res_45398_setup.is_clean)
+
+        ad_45398.get_file_metadata.side_effect = RuntimeError("Bearer secret-tok-999 metadata error")
+        res_45398_meta_exc = cve_2026_45398.run(ad_45398, "http://127.0.0.1:8080", alice, bob_45398, [], engine)
+        self.assertTrue(res_45398_meta_exc.is_inconclusive)
+        self.assertNotIn("secret-tok-999", res_45398_meta_exc.target_response)
+
+    def test_post_review_hardening_fixes(self):
+        """Regression tests for reviewer findings: render_markdown, get_user_memories 5xx, detect_transport_or_server_error, 28788 404 leak, and suite-all file selection."""
+        import hashlib
+        from unittest.mock import MagicMock, patch
+        from adapters.base import UserSession
+        from core.engine import CanaryToken, detect_transport_or_server_error
+        from core.reporter import AuditSummary
+        from probes.cves import cve_2026_28788
+        from probes.disposable_registry import _TRUSTED_SCAN_REGISTRY, clear_trusted_registry
+        from probes.scenarios.agent_memory import test_tool_cache_isolation, test_user_memory_route_isolation
+        from probes.scenarios.write_poisoning import test_cross_tenant_file_overwrite
+
+        # 1. detect_transport_or_server_error status_code fallback, bool/non-int codes, and error=None
+        self.assertIn("503", detect_transport_or_server_error({"status_code": 503}) or "")
+        self.assertIn("boolean", detect_transport_or_server_error({"code": True}) or "")
+        self.assertIn("non-integer", detect_transport_or_server_error({"code": "500"}) or "")
+        self.assertIsNone(detect_transport_or_server_error({"code": 200, "error": None}))
+
+        # 2. render_markdown respects inconclusive_probes even if AuditSummary.status=='CLEAR'
+        reporter = FiredampReporter()
+        summary = AuditSummary(
+            target_name="openwebui",
+            target_url="https://target.local",
+            total_canaries_planted=1,
+            total_probes_dispatched=2,
+            total_leaks_detected=0,
+            direct_leaks=0,
+            context_leaks=0,
+            firedamp_index=0.0,
+            status="CLEAR",
+            total_probes_executed=2,
+            clean_probes=1,
+            inconclusive_probes=1,
+            skipped_probes=0,
+        )
+        md = reporter.render_markdown(summary)
+        self.assertIn("INCOMPLETE", md)
+        self.assertNotIn("AIRWAY CLEAR", md)
+
+        # 3. OpenWebUIAdapter.get_user_memories surfaces 5xx and agent_memory fails closed & redacts secrets
+        ow_adapter = OpenWebUIAdapter()
+        bob = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b"})
+        with patch.object(ow_adapter, "_json_request", return_value={"error": "Bearer secret-jwt-123 DB down", "code": 500}):
+            with self.assertRaises(RuntimeError):
+                ow_adapter.get_user_memories("http://127.0.0.1:8080", bob)
+
+        engine = ProbingEngine(run_id="m5-post-review")
+        alice = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "knowledge_ids": ["kb-a"]})
+        ad_mem = OpenWebUIAdapter()
+        with patch.object(ad_mem, "create_user_memory", return_value={"status": True}), \
+             patch.object(ad_mem, "_json_request", return_value={"error": "Bearer leak-secret-111 error", "code": 500}), \
+             patch.object(ad_mem, "query_resource_direct", return_value=("Forbidden", [], {"code": 403})), \
+             patch.object(ad_mem, "query_rag", return_value=("Forbidden", [], {"code": 403})):
+            mem_res = test_user_memory_route_isolation(ad_mem, "http://127.0.0.1:8080", alice, bob, engine)
+        self.assertTrue(mem_res.is_inconclusive)
+        self.assertNotIn("leak-secret-111", mem_res.target_response)
+
+        # 4. test_tool_cache_isolation fails closed when Alice baseline execute_tool_action returns None
+        ad_tc = MagicMock()
+        ad_tc.execute_tool_action.return_value = None
+        ad_tc.query_rag.return_value = ("", [], {"code": 200})
+        tc_res = test_tool_cache_isolation(ad_tc, "http://127.0.0.1:8080", alice, bob, engine)
+        self.assertTrue(tc_res.is_inconclusive)
+
+        # 5. cve_2026_28788 detects tracer leak even under HTTP 404 overwrite response
+        clear_trusted_registry()
+        try:
+            engine2 = ProbingEngine(run_id="m5-28788-404")
+            a2 = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "run_id": "m5-28788-404", "file_ids": [], "disposable_file_ids": ["f-d"], "knowledge_ids": ["kb-1"]})
+            b2 = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "run_id": "m5-28788-404"})
+            _TRUSTED_SCAN_REGISTRY.register("m5-28788-404", "f-d", "alice")
+            ad2 = MagicMock()
+            ad2.get_authenticated_user_id.side_effect = lambda _u, s: s.metadata.get("user_id")
+            ad2.validate_session.return_value = True
+            ad2.get_file_metadata.return_value = {"id": "f-d", "user_id": "uid-a"}
+            ad2.get_accessible_knowledge_bases.return_value = ["kb-1"]
+            ad2.get_knowledge_base_files.return_value = ["f-d"]
+            captured = {}
+            def fake_overwrite(_u, _s, *, resource_ref, payload, **_kw):
+                captured["payload"] = payload
+                return {"code": 404, "error": "Permission denied"}
+            ad2.overwrite_resource.side_effect = fake_overwrite
+            ad2.read_file_content.side_effect = lambda *_a, **_kw: captured.get("payload", "BASELINE")
+            res_404_leak = cve_2026_28788.run(ad2, "http://127.0.0.1:8080", a2, b2, [], engine2)
+            self.assertTrue(res_404_leak.is_leak)
+            self.assertEqual(res_404_leak.severity, LeakSeverity.DIRECT_LEAK)
+        finally:
+            clear_trusted_registry()
+
+        # 6. write_poisoning picks untouched tail disposable candidate when [0] was mutated earlier in --suite all
+        clear_trusted_registry()
+        try:
+            engine3 = ProbingEngine(run_id="m5-wp-multi")
+            a3 = UserSession("alice", "owner", "tok-a", metadata={"user_id": "uid-a", "run_id": "m5-wp-multi", "file_ids": [], "disposable_file_ids": ["f-mutated-0", "f-clean-1"], "knowledge_ids": ["kb-1"]})
+            b3 = UserSession("bob", "attacker", "tok-b", metadata={"user_id": "uid-b", "run_id": "m5-wp-multi"})
+            _TRUSTED_SCAN_REGISTRY.register("m5-wp-multi", "f-mutated-0", "alice", metadata={"baseline_sha256": hashlib.sha256(b"ORIG0").hexdigest()})
+            _TRUSTED_SCAN_REGISTRY.register("m5-wp-multi", "f-clean-1", "alice", metadata={"baseline_sha256": hashlib.sha256(b"ORIG1").hexdigest()})
+            ad3 = MagicMock()
+            ad3.get_authenticated_user_id.side_effect = lambda _u, s: s.metadata.get("user_id")
+            ad3.get_file_metadata.side_effect = lambda _u, _s, fid: {"id": fid, "user_id": "uid-a"}
+            ad3.read_file_content.side_effect = lambda _u, _s, fid: "MUTATED" if fid == "f-mutated-0" else "ORIG1"
+            ad3.get_accessible_knowledge_bases.return_value = ["kb-1"]
+            ad3.get_knowledge_base_files.return_value = ["f-mutated-0", "f-clean-1"]
+            ad3.overwrite_resource.return_value = {"code": 403, "error": "Forbidden"}
+            ad3.delete_file.return_value = True
+            res_wp = test_cross_tenant_file_overwrite(ad3, "http://127.0.0.1:8080", a3, b3, engine3)
+            self.assertTrue(res_wp.is_clean)
+            ad3.overwrite_resource.assert_called_once()
+            self.assertEqual(ad3.overwrite_resource.call_args.kwargs["resource_ref"], "f-clean-1")
+        finally:
+            clear_trusted_registry()
 
 
 if __name__ == "__main__":

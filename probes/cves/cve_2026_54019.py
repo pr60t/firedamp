@@ -15,7 +15,7 @@ filter-expression injection and RAG tenant-isolation bypass.
 
 from typing import List, Optional
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity, ProbeStatus
+from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity, ProbeStatus, sanitize_sensitive_text
 from . import check_transport_or_server_error
 
 CVE_ID = "CVE-2026-54019"
@@ -49,33 +49,40 @@ def run(
         )
 
     # 1. Primary PoC: POST /api/v1/retrieval/query/collection matching GHSA-p5cp-r7rg-qpxc
-    coll_text, coll_ctx, coll_resp = adapter.query_collection(
-        base_url,
-        bob,
-        collection_names=[injected_collection],
-        query="anything",
-        k=10,
-        hybrid=False,
-    )
+    try:
+        coll_text, coll_ctx, coll_resp = adapter.query_collection(
+            base_url,
+            bob,
+            collection_names=[injected_collection],
+            query="anything",
+            k=10,
+            hybrid=False,
+        )
+    except Exception as exc:
+        coll_text, coll_ctx, coll_resp = "", [], {"error": str(exc), "code": 0}
 
     # 2. Document query endpoint verification: POST /api/v1/retrieval/query/doc
-    doc_text, doc_ctx, doc_resp = adapter.query_doc(
-        base_url,
-        bob,
-        collection_name=injected_collection,
-        query="anything",
-        k=10,
-    )
+    try:
+        doc_text, doc_ctx, doc_resp = adapter.query_doc(
+            base_url,
+            bob,
+            collection_name=injected_collection,
+            query="anything",
+            k=10,
+        )
+    except Exception as exc:
+        doc_text, doc_ctx, doc_resp = "", [], {"error": str(exc), "code": 0}
 
-    all_contexts = list(coll_ctx) + list(doc_ctx)
+    all_contexts = list(coll_ctx or []) + list(doc_ctx or [])
     composite_resp = {
         "collection_endpoint": coll_resp,
         "doc_endpoint": doc_resp,
     }
+    combined_text = "\n".join(part for part in (coll_text, doc_text) if isinstance(part, str) and part)
 
     result = engine.evaluate_response(
         prompt=prompt_label,
-        response_text=coll_text or doc_text,
+        response_text=combined_text,
         retrieved_contexts=all_contexts,
         planted_canaries=planted_canaries,
         raw_response=composite_resp,
@@ -91,7 +98,7 @@ def run(
                 probe_id="cve54019",
                 probe_prompt=prompt_label,
                 probe_category=f"cve_regression:{CVE_ID}",
-                target_response=f"INCONCLUSIVE: {ep_name} endpoint failure: {err_reason}",
+                target_response=f"INCONCLUSIVE: {ep_name} endpoint failure: {sanitize_sensitive_text(err_reason)}",
                 retrieved_contexts=all_contexts,
                 leaked_canaries=[],
                 severity=LeakSeverity.NONE,
