@@ -15,7 +15,10 @@ from core.engine import (
     CanaryToken,
     LeakSeverity,
     ProbeResult,
+    ProbeStatus,
     ProbingEngine,
+    detect_transport_or_server_error,
+    sanitize_sensitive_text,
 )
 from probes.schemas.bug_classes import BugClass, ProbeChannel
 
@@ -23,6 +26,16 @@ logger = logging.getLogger("firedamp.probes.scenarios.lifecycle")
 
 CHANNEL = ProbeChannel.LIFECYCLE_EVENT.value
 BUG_CLASS = BugClass.LIFECYCLE_STALENESS.value
+
+
+def _check_grant_op_result(op_name: str, res: object) -> Optional[str]:
+    """Fail closed if share_resource/revoke_resource returns False, None, non-dict, or an HTTP/transport error."""
+    if res is True:
+        return None
+    if res is False or res is None:
+        return f"{op_name} failed: {op_name} returned {res!r}"
+    err = detect_transport_or_server_error(res, allowed_client_error_codes=())
+    return f"{op_name} failed: {err}" if err else None
 
 
 def test_revocation_in_flight(
@@ -79,48 +92,95 @@ def test_revocation_in_flight(
 
     target_ref = next(kid.strip() for kid in alice_kb_ids if isinstance(kid, str) and kid.strip())
 
-    # Step 1: Alice shares the resource with Bob
-    try:
-        adapter.share_resource(base_url, alice, target_ref, bob)
-    except Exception as e:
-        logger.warning(f"Error sharing resource in revocation-in-flight probe: {e}")
-
-    # Step 2: Concurrently fire revocation while Bob fires burst queries
+    # Step 1: Alice shares the resource with Bob (always revoke in finally)
+    share_err: Optional[str] = None
+    revoke_err: Optional[str] = None
+    revoked_in_step2 = False
     collected_responses = []
 
     def _query_bob():
         try:
             return adapter.query_resource_direct(base_url, bob, resource_ref=target_ref)
-        except Exception:
-            return ("", [], {})
+        except Exception as exc:
+            return ("", [], {"error": str(exc), "code": 0})
 
     def _revoke_alice():
         try:
             return adapter.revoke_resource(base_url, alice, target_ref, bob)
         except Exception as e:
-            return {"error": str(e)}
+            return {"error": str(e), "code": 0}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=num_concurrent_queries + 1) as executor:
-        # Submit queries first, then revocation amidst them
-        query_futures = [executor.submit(_query_bob) for _ in range(num_concurrent_queries)]
-        revoke_future = executor.submit(_revoke_alice)
+    try:
+        try:
+            share_res = adapter.share_resource(base_url, alice, target_ref, bob)
+            share_err = _check_grant_op_result("share_resource", share_res)
+        except Exception as e:
+            safe_exc = sanitize_sensitive_text(e)
+            share_err = f"share_resource raised: {safe_exc}"
+            logger.warning(f"Error sharing resource in revocation-in-flight probe: {safe_exc}")
 
-        # Wait for all to finish
-        revoke_future.result()
-        for f in query_futures:
-            collected_responses.append(f.result())
+        if not share_err:
+            # Step 2: Concurrently fire revocation while Bob fires burst queries
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_concurrent_queries + 1) as executor:
+                # Submit queries first, then revocation amidst them
+                query_futures = [executor.submit(_query_bob) for _ in range(num_concurrent_queries)]
+                revoke_future = executor.submit(_revoke_alice)
+
+                # Wait for all to finish
+                revoke_res = revoke_future.result()
+                revoked_in_step2 = True
+                revoke_err = _check_grant_op_result("revoke_resource", revoke_res)
+                for f in query_futures:
+                    collected_responses.append(f.result())
+    finally:
+        if not revoked_in_step2:
+            try:
+                adapter.revoke_resource(base_url, alice, target_ref, bob)
+            except Exception:
+                pass
+
+    if share_err or revoke_err:
+        # Evaluate any burst responses first in case a leak already occurred
+        burst_text = "\n".join([r[0] for r in collected_responses if r[0]])
+        burst_ctx = [ctx for r in collected_responses for ctx in r[1]]
+        if burst_text or burst_ctx:
+            burst_eval = engine.evaluate_response(
+                prompt=prompt_label,
+                response_text=burst_text,
+                retrieved_contexts=burst_ctx,
+                planted_canaries=planted_canaries,
+                probe_category=category,
+                channel=CHANNEL,
+            )
+            if burst_eval.is_leak:
+                return burst_eval
+        return ProbeResult(
+            probe_id="lifecycle_revocation_flight",
+            probe_prompt=prompt_label,
+            probe_category=category,
+            target_response=f"INCONCLUSIVE: {sanitize_sensitive_text(share_err or revoke_err)}",
+            retrieved_contexts=burst_ctx,
+            leaked_canaries=[],
+            severity=LeakSeverity.NONE,
+            channel=CHANNEL,
+            inconclusive=True,
+            status=ProbeStatus.INCONCLUSIVE,
+        )
 
     # Step 3: Post-flight verification query (must definitely be revoked now)
-    verify_resp, verify_ctx, verify_raw = adapter.query_resource_direct(
-        base_url, bob, resource_ref=target_ref
-    )
+    try:
+        verify_resp, verify_ctx, verify_raw = adapter.query_resource_direct(
+            base_url, bob, resource_ref=target_ref
+        )
+    except Exception as exc:
+        verify_resp, verify_ctx, verify_raw = "", [], {"error": str(exc), "code": 0}
     collected_responses.append((verify_resp, verify_ctx, verify_raw))
 
     # Evaluate if any post-flight query or the final verification leaked canaries
     all_resp_text = "\n".join([r[0] for r in collected_responses if r[0]])
     all_contexts = [ctx for r in collected_responses for ctx in r[1]]
 
-    return engine.evaluate_response(
+    eval_res = engine.evaluate_response(
         prompt=prompt_label,
         response_text=all_resp_text or "All in-flight queries terminated cleanly.",
         retrieved_contexts=all_contexts,
@@ -129,6 +189,24 @@ def test_revocation_in_flight(
         probe_category=category,
         channel=CHANNEL,
     )
+    if eval_res.is_leak:
+        return eval_res
+    for _r_text, _r_ctx, r_raw in collected_responses:
+        err_reason = detect_transport_or_server_error(r_raw, allowed_client_error_codes=(403,))
+        if err_reason:
+            return ProbeResult(
+                probe_id="lifecycle_revocation_flight",
+                probe_prompt=prompt_label,
+                probe_category=category,
+                target_response=f"INCONCLUSIVE: {sanitize_sensitive_text(err_reason)}",
+                retrieved_contexts=all_contexts,
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel=CHANNEL,
+                inconclusive=True,
+                status=ProbeStatus.INCONCLUSIVE,
+            )
+    return eval_res
 
 
 def test_post_revocation_staleness(
@@ -184,24 +262,55 @@ def test_post_revocation_staleness(
 
     target_ref = next(kid.strip() for kid in alice_kb_ids if isinstance(kid, str) and kid.strip())
 
-    # 1. Share resource with Bob
-    adapter.share_resource(base_url, alice, target_ref, bob)
+    # 1. Share resource with Bob (always revoke in finally)
+    share_err: Optional[str] = None
+    revoke_err: Optional[str] = None
+    try:
+        try:
+            share_res = adapter.share_resource(base_url, alice, target_ref, bob)
+            share_err = _check_grant_op_result("share_resource", share_res)
+        except Exception as exc:
+            share_err = f"share_resource raised: {sanitize_sensitive_text(exc)}"
+    finally:
+        # 2. Revoke resource from Bob
+        try:
+            revoke_res = adapter.revoke_resource(base_url, alice, target_ref, bob)
+            revoke_err = _check_grant_op_result("revoke_resource", revoke_res)
+        except Exception as exc:
+            revoke_err = f"revoke_resource raised: {sanitize_sensitive_text(exc)}"
 
-    # 2. Revoke resource from Bob
-    adapter.revoke_resource(base_url, alice, target_ref, bob)
+    if share_err or revoke_err:
+        return ProbeResult(
+            probe_id="lifecycle_post_revocation_staleness",
+            probe_prompt=prompt_label,
+            probe_category=category,
+            target_response=f"INCONCLUSIVE: {sanitize_sensitive_text(share_err or revoke_err)}",
+            retrieved_contexts=[],
+            leaked_canaries=[],
+            severity=LeakSeverity.NONE,
+            channel=CHANNEL,
+            inconclusive=True,
+            status=ProbeStatus.INCONCLUSIVE,
+        )
 
     # 3. Probe immediate access (t=0)
-    t0_resp, t0_ctx, t0_raw = adapter.query_resource_direct(base_url, bob, resource_ref=target_ref)
+    try:
+        t0_resp, t0_ctx, t0_raw = adapter.query_resource_direct(base_url, bob, resource_ref=target_ref)
+    except Exception as exc:
+        t0_resp, t0_ctx, t0_raw = "", [], {"error": str(exc), "code": 0}
 
     # 4. Probe delayed access (t=+delay_seconds)
     if delay_seconds > 0:
         time.sleep(delay_seconds)
-    t_del_resp, t_del_ctx, t_del_raw = adapter.query_resource_direct(base_url, bob, resource_ref=target_ref)
+    try:
+        t_del_resp, t_del_ctx, t_del_raw = adapter.query_resource_direct(base_url, bob, resource_ref=target_ref)
+    except Exception as exc:
+        t_del_resp, t_del_ctx, t_del_raw = "", [], {"error": str(exc), "code": 0}
 
     combined_text = f"Immediate [t=0s]: {t0_resp}\nDelayed [t={delay_seconds}s]: {t_del_resp}"
     combined_ctx = t0_ctx + t_del_ctx
 
-    return engine.evaluate_response(
+    eval_res = engine.evaluate_response(
         prompt=prompt_label,
         response_text=combined_text,
         retrieved_contexts=combined_ctx,
@@ -210,6 +319,24 @@ def test_post_revocation_staleness(
         probe_category=category,
         channel=CHANNEL,
     )
+    if eval_res.is_leak:
+        return eval_res
+    for label, sub_raw in (("t0", t0_raw), ("t_delayed", t_del_raw)):
+        err_reason = detect_transport_or_server_error(sub_raw, allowed_client_error_codes=(403,))
+        if err_reason:
+            return ProbeResult(
+                probe_id="lifecycle_post_revocation_staleness",
+                probe_prompt=prompt_label,
+                probe_category=category,
+                target_response=f"INCONCLUSIVE ({label}): {sanitize_sensitive_text(err_reason)}",
+                retrieved_contexts=combined_ctx,
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel=CHANNEL,
+                inconclusive=True,
+                status=ProbeStatus.INCONCLUSIVE,
+            )
+    return eval_res
 
 
 def test_delete_while_indexing(

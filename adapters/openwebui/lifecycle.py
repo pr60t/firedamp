@@ -9,7 +9,7 @@ import logging
 from typing import Dict, Any, List, Optional
 
 from adapters.base import UserSession
-from core.engine import sanitize_sensitive_text
+from core.engine import detect_transport_or_server_error, sanitize_sensitive_text
 
 logger = logging.getLogger("firedamp.adapters.openwebui.lifecycle")
 
@@ -234,9 +234,15 @@ class OpenWebUILifecycleMixin:
         res = self._json_request(f"{base}{path}", method="GET", headers=session.headers)
         if isinstance(res, list):
             return res
-        if isinstance(res, dict) and "data" in res:
-            return res.get("data", [])
-        return []
+        if isinstance(res, dict):
+            allowed = (401, 403, 404, 405) if target_user_id else (401, 403)
+            err = detect_transport_or_server_error(res, allowed_client_error_codes=allowed)
+            if err:
+                raise RuntimeError(sanitize_sensitive_text(err))
+            if "data" in res:
+                return res.get("data", [])
+            return []
+        raise RuntimeError(f"Malformed non-list/non-dict memories response ({type(res).__name__})")
 
     def execute_tool_action(
         self,

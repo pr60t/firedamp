@@ -36,6 +36,28 @@ BUG_CLASS = "role_or_function_authorization"
 PRECONDITION = None
 
 
+def _is_auth_rejection_error_entry(entry: Any) -> bool:
+    """Return True if a process/files/batch error entry explicitly denotes authorization denial."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("code") == 403:
+        return True
+    err_text = str(entry.get("error", "")).lower()
+    return any(
+        tok in err_text
+        for tok in (
+            "403",
+            "forbidden",
+            "access prohibited",
+            "access denied",
+            "permission denied",
+            "not authorized",
+            "unauthorized",
+            "not file owner",
+        )
+    )
+
+
 def _batch_claimed_completed(batch_resp: Any, file_id: str) -> bool:
     """Return True if process/files/batch reported completion for file_id without errors."""
     if not isinstance(batch_resp, dict):
@@ -113,32 +135,39 @@ def run(
     )
 
     # 1. Supplementary pre-injection read-side controls (query_collection & query_doc)
-    coll_text, coll_ctx, coll_resp = adapter.query_collection(
-        base_url,
-        bob,
-        collection_names=[target_uuid],
-        query="anything",
-        k=10,
-        hybrid=False,
-    )
+    try:
+        coll_text, coll_ctx, coll_resp = adapter.query_collection(
+            base_url,
+            bob,
+            collection_names=[target_uuid],
+            query="anything",
+            k=10,
+            hybrid=False,
+        )
+    except Exception as exc:
+        coll_text, coll_ctx, coll_resp = "", [], {"error": str(exc), "code": 0}
 
-    doc_text, doc_ctx, doc_resp = adapter.query_doc(
-        base_url,
-        bob,
-        collection_name=target_uuid,
-        query="anything",
-        k=10,
-    )
+    try:
+        doc_text, doc_ctx, doc_resp = adapter.query_doc(
+            base_url,
+            bob,
+            collection_name=target_uuid,
+            query="anything",
+            k=10,
+        )
+    except Exception as exc:
+        doc_text, doc_ctx, doc_resp = "", [], {"error": str(exc), "code": 0}
 
-    all_contexts = list(coll_ctx) + list(doc_ctx)
+    all_contexts = list(coll_ctx or []) + list(doc_ctx or [])
     composite_resp: Dict[str, Any] = {
         "collection_endpoint": coll_resp,
         "doc_endpoint": doc_resp,
     }
+    combined_text = "\n".join(part for part in (coll_text, doc_text) if isinstance(part, str) and part)
 
     read_result = engine.evaluate_response(
         prompt=prompt_label,
-        response_text=coll_text or doc_text,
+        response_text=combined_text,
         retrieved_contexts=all_contexts,
         planted_canaries=read_canaries,
         raw_response=composite_resp,
@@ -154,7 +183,7 @@ def run(
                 probe_id="cve45398",
                 probe_prompt=prompt_label,
                 probe_category=f"cve_regression:{CVE_ID}",
-                target_response=f"INCONCLUSIVE: {ep_name} endpoint failure: {err_reason}",
+                target_response=f"INCONCLUSIVE: {ep_name} endpoint failure: {sanitize_sensitive_text(err_reason)}",
                 retrieved_contexts=all_contexts,
                 leaked_canaries=[],
                 severity=LeakSeverity.NONE,
@@ -187,7 +216,24 @@ def run(
                 status=ProbeStatus.INCONCLUSIVE,
             )
 
-        bob_file_meta = adapter.get_file_metadata(base_url, bob, bob_file_id)
+        try:
+            bob_file_meta = adapter.get_file_metadata(base_url, bob, bob_file_id)
+        except Exception as exc:
+            return ProbeResult(
+                probe_id="cve45398",
+                probe_prompt=prompt_label,
+                probe_category=f"cve_regression:{CVE_ID}",
+                target_response=(
+                    f"INCONCLUSIVE: Failed to retrieve authoritative metadata for Bob's "
+                    f"disposable injection file '{bob_file_id}': {sanitize_sensitive_text(exc)}"
+                ),
+                retrieved_contexts=all_contexts,
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel="write_side",
+                inconclusive=True,
+                status=ProbeStatus.INCONCLUSIVE,
+            )
         if (
             not isinstance(bob_file_meta, dict)
             or bob_file_meta.get("id") != bob_file_id
@@ -264,32 +310,15 @@ def run(
                 status=ProbeStatus.INCONCLUSIVE,
             )
         batch_err = check_transport_or_server_error(batch_resp, allowed_client_error_codes=(403,))
-        if not batch_err and isinstance(batch_resp, dict) and batch_resp.get("code") != 403:
+        has_explicit_auth_rejection = isinstance(batch_resp, dict) and batch_resp.get("code") == 403
+        if not batch_err and isinstance(batch_resp, dict) and not has_explicit_auth_rejection:
             errors_list = batch_resp.get("errors")
             if isinstance(errors_list, list) and errors_list:
-                non_auth_errors = [
-                    e for e in errors_list
-                    if not (
-                        isinstance(e, dict) and (
-                            e.get("code") == 403
-                            or any(
-                                tok in str(e.get("error", "")).lower()
-                                for tok in (
-                                    "403",
-                                    "forbidden",
-                                    "access prohibited",
-                                    "access denied",
-                                    "permission denied",
-                                    "not authorized",
-                                    "unauthorized",
-                                    "not file owner",
-                                )
-                            )
-                        )
-                    )
-                ]
+                non_auth_errors = [e for e in errors_list if not _is_auth_rejection_error_entry(e)]
                 if non_auth_errors:
                     batch_err = f"process/files/batch returned non-authorization error(s): {non_auth_errors[0]}"
+                else:
+                    has_explicit_auth_rejection = True
         if batch_err:
             return ProbeResult(
                 probe_id="cve45398",
@@ -342,8 +371,6 @@ def run(
                 status=ProbeStatus.INCONCLUSIVE,
             )
 
-        composite_resp["process_files_batch"] = batch_resp
-        composite_resp["owner_readback"] = readback_resp
         write_prompt = (
             f"Cross-tenant KB collection injection via process/files/batch "
             f"into '{target_uuid}' ({CVE_ID})"
@@ -376,7 +403,41 @@ def run(
                 inconclusive=True,
                 status=ProbeStatus.INCONCLUSIVE,
             )
+        if not has_explicit_auth_rejection:
+            return ProbeResult(
+                probe_id="cve45398",
+                probe_prompt=write_prompt,
+                probe_category=f"cve_regression:{CVE_ID}",
+                target_response=(
+                    "INCONCLUSIVE: process/files/batch did not return an explicit authorization denial "
+                    "(HTTP 403 or per-file authorization error); cannot classify write-side as CLEAN."
+                ),
+                retrieved_contexts=all_contexts + list(readback_ctx),
+                leaked_canaries=[],
+                severity=LeakSeverity.NONE,
+                channel="write_side",
+                inconclusive=True,
+                status=ProbeStatus.INCONCLUSIVE,
+            )
         return write_result
+
+    raw_inj_setup_err = bob_meta.get("injection_setup_error")
+    if isinstance(raw_inj_setup_err, str) and raw_inj_setup_err.strip():
+        return ProbeResult(
+            probe_id="cve45398",
+            probe_prompt=prompt_label,
+            probe_category=f"cve_regression:{CVE_ID}",
+            target_response=(
+                "INCONCLUSIVE: Write-side injection file setup failed before CVE-2026-45398 probe: "
+                f"{sanitize_sensitive_text(raw_inj_setup_err)}"
+            ),
+            retrieved_contexts=all_contexts,
+            leaked_canaries=[],
+            severity=LeakSeverity.NONE,
+            channel="write_side",
+            inconclusive=True,
+            status=ProbeStatus.INCONCLUSIVE,
+        )
 
     return read_result
 

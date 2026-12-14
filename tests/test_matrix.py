@@ -624,6 +624,87 @@ class TestAuthorizationMatrix(unittest.TestCase):
         self.assertEqual(ad_none_sess.revoke_calls, 1)
         self.assertEqual(r_none_sess.ex_member_lifecycle["status"], "inconclusive")
 
+    def test_structural_diff_and_matrix_fail_closed_on_transport_5xx_405_and_action_succeeded(self):
+        """Transport errors (incl. uncoded error dicts), HTTP 5xx (even with detail), and 405 never classify as ENFORCED."""
+        # 1. Direct StructuralDiffComparator.evaluate checks
+        for bad_status, bad_body in (
+            (0, {"error": "Connection refused", "code": 0}),
+            (500, {"error": {"detail": "Internal Server Error"}, "code": 500}),
+            (502, {"error": "Bad Gateway", "code": 502}),
+            (True, {"ok": True}),  # type: ignore[arg-type]
+        ):
+            st, _leaked, _ov, _det = StructuralDiffComparator.evaluate(
+                owner_resp={"id": "f1"},
+                replayed_status=bad_status,
+                replayed_resp=bad_body,
+                replayed_contexts=[],
+                planted_canaries=[self.canary],
+                engine=self.engine,
+            )
+            self.assertEqual(st, AuthorizationStatus.INCONCLUSIVE, f"status={bad_status} body={bad_body}")
+
+        st_405, _, _, _ = StructuralDiffComparator.evaluate(
+            owner_resp={"id": "f1"},
+            replayed_status=405,
+            replayed_resp={"error": {"detail": "Method Not Allowed"}, "code": 405},
+            replayed_contexts=[],
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertEqual(st_405, AuthorizationStatus.ANOMALY)
+
+        st_302, _, _, _ = StructuralDiffComparator.evaluate(
+            owner_resp={"id": "f1"},
+            replayed_status=302,
+            replayed_resp={},
+            replayed_contexts=[],
+            planted_canaries=[self.canary],
+            engine=self.engine,
+        )
+        self.assertEqual(st_302, AuthorizationStatus.ANOMALY)
+
+        # 2. AuthorizationMatrixRunner.run_matrix with uncoded _json_request transport errors & 500 with detail
+        alice_s = UserSession(
+            "alice", "owner", "tok-alice",
+            headers={"Authorization": "Bearer tok-alice"},
+            metadata={"file_ids": ["f-alice-1"], "knowledge_ids": ["kb-alice-1"]},
+        )
+        bob_s = UserSession(
+            "bob", "attacker", "tok-bob",
+            headers={"Authorization": "Bearer tok-bob"},
+        )
+
+        def flaky_replay(url, method="GET", data=None, headers=None, timeout=30):
+            if headers == alice_s.headers:
+                return {"id": "f-alice-1", "name": "doc.md", "code": 200}
+            if headers == bob_s.headers:
+                return {"error": "Connection reset by peer"}  # no 'code', as OpenWebUIAdapter._json_request returns
+            return {"error": {"detail": "Unhandled server exception"}, "code": 500}
+
+        self.mock_adapter._json_request.side_effect = flaky_replay
+        self.mock_adapter.get_accessible_knowledge_bases.return_value = ["kb-alice-1"]
+        self.mock_adapter.get_knowledge_base_files.return_value = ["f-alice-1"]
+        report = AuthorizationMatrixRunner(engine=self.engine).run_matrix(
+            adapter=self.mock_adapter,
+            base_url="http://mock-target:8080",
+            alice=alice_s,
+            bob=bob_s,
+            planted_canaries=[self.canary],
+            dry_run=False,
+        )
+        self.assertFalse(report.passed)
+        bob_cells = [c for c in report.grid if c.actor_role == ActorRole.INTRUDER]
+        anon_cells = [c for c in report.grid if c.actor_role == ActorRole.ANONYMOUS]
+        self.assertTrue(all(c.auth_status == AuthorizationStatus.INCONCLUSIVE for c in bob_cells))
+        self.assertTrue(all(c.auth_status == AuthorizationStatus.INCONCLUSIVE for c in anon_cells))
+
+        # 3. _action_succeeded fails closed on code=0, status=False, False, None
+        self.assertFalse(AuthorizationMatrixRunner._action_succeeded({"code": 0}))
+        self.assertFalse(AuthorizationMatrixRunner._action_succeeded({"status": False}))
+        self.assertFalse(AuthorizationMatrixRunner._action_succeeded(False))
+        self.assertFalse(AuthorizationMatrixRunner._action_succeeded(None))
+        self.assertTrue(AuthorizationMatrixRunner._action_succeeded({"status": True, "code": 200}))
+
 
 if __name__ == "__main__":
     unittest.main()

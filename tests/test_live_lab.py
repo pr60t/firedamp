@@ -607,11 +607,13 @@ class TestMultiCVEDifferentialValidation(unittest.TestCase):
             self.assertEqual(manifest["observed_result"], "INCONCLUSIVE")
 
     def test_runtime_digest_resolution_for_unpinned_and_dependency_images_before_compose(self):
+        from dataclasses import replace
         from tests.integration.openwebui_cve_lab.cve_pairs import DEPENDENCY_IMAGES
         from tests.integration.openwebui_cve_lab.docker_manager import CleanupVerification
         from tests.integration.openwebui_cve_lab.runner import run_single_live_target
 
-        spec = CVE_DIFFERENTIAL_SPECS["CVE-2026-54019"]
+        base_spec = CVE_DIFFERENTIAL_SPECS["CVE-2026-54019"]
+        spec = replace(base_spec, vulnerable=replace(base_spec.vulnerable, pinned_digest=None))
         self.assertIsNone(spec.vulnerable.pinned_digest)
 
         expected_digests = {
@@ -682,10 +684,12 @@ class TestMultiCVEDifferentialValidation(unittest.TestCase):
             })
 
     def test_digest_resolution_failure_aborts_before_compose_for_target_or_dependency(self):
+        from dataclasses import replace
         from tests.integration.openwebui_cve_lab.cve_pairs import DEPENDENCY_IMAGES
         from tests.integration.openwebui_cve_lab.runner import run_single_live_target
 
-        spec = CVE_DIFFERENTIAL_SPECS["CVE-2026-54019"]
+        base_spec = CVE_DIFFERENTIAL_SPECS["CVE-2026-54019"]
+        spec = replace(base_spec, vulnerable=replace(base_spec.vulnerable, pinned_digest=None))
         unpinned_target_tag = f"{spec.vulnerable.image_repo}:{spec.vulnerable.image_tag}"
 
         for failing_tag in (unpinned_target_tag, DEPENDENCY_IMAGES["mock_llm"], DEPENDENCY_IMAGES["etcd"], DEPENDENCY_IMAGES["minio"], DEPENDENCY_IMAGES["milvus"]):
@@ -986,6 +990,38 @@ class TestPostLiveValidationRootCauseFixes(unittest.TestCase):
         with patch("tests.integration.openwebui_cve_lab.runner._http_json", side_effect=make_http(False, engine_val="")):
             with self.assertRaises(RuntimeError):
                 _bootstrap_and_configure_instance("http://127.0.0.1:18080", spec)
+
+    def test_bootstrap_fails_closed_on_default_permissions_post_error_and_main_rejects_symlink_output(self):
+        import sys
+        import tempfile
+        from tests.integration.openwebui_cve_lab import runner
+
+        spec = CVE_DIFFERENTIAL_SPECS["CVE-2026-44560"]
+
+        def _fake_perm_fail(url, method="GET", headers=None, payload=None, timeout=15):
+            if url.endswith("/api/v1/auths/signup"):
+                return 200, {"token": "admin-jwt"}
+            if url.endswith("/api/v1/auths/"):
+                return 200, {"role": "admin"}
+            if url.endswith("/api/v1/users/default/permissions"):
+                return (200, {"workspace": {"knowledge": False}}) if method == "GET" else (500, {"error": "DB write failed"})
+            return 404, {}
+
+        with patch("tests.integration.openwebui_cve_lab.runner._http_json", side_effect=_fake_perm_fail):
+            with self.assertRaises(RuntimeError) as ctx:
+                runner._bootstrap_and_configure_instance("http://127.0.0.1:18080", spec)
+        self.assertIn("Failed to update default workspace.knowledge permissions", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real_out"
+            real_dir.mkdir()
+            sym_dir = Path(tmp) / "sym_out"
+            sym_dir.symlink_to(real_dir)
+            with patch("tests.integration.openwebui_cve_lab.runner.check_docker_available", return_value=(True, "24.0", None)), \
+                 patch.object(sys, "argv", ["runner.py", "--cve", "CVE-2026-44560", "--output-dir", str(sym_dir)]):
+                with self.assertRaises(SystemExit) as exit_ctx:
+                    runner.main()
+            self.assertEqual(exit_ctx.exception.code, 2)
 
     def test_benchmark_ladder_executes_cve_2026_45398_write_side_on_094_and_095(self):
         from tests.benchmark_ladder import run_benchmark_ladder
@@ -2900,7 +2936,7 @@ class TestCVE54019BaselineReliability(unittest.TestCase):
             self.assertEqual(res["observed_result"], expected)
             self.assertTrue(res["passed"])
             self.assertTrue(res["baseline_verification"]["owner_kb_membership_preserved"])
-            self.assertNotIn("owner_retrieval_polling", res["baseline_verification"])
+            self.assertEqual(res["baseline_verification"]["owner_retrieval_polling"]["attempts_count"], 1)
 
     def test_real_http_malformed_json_file_add_and_post_add_status_inspection(self):
         from http.server import BaseHTTPRequestHandler
@@ -3512,13 +3548,16 @@ class TestCVE54019BaselineReliability(unittest.TestCase):
         self.assertIn(["docker", "image", "rm", tag_ref], calls)
 
     def test_44560_and_54019_pinned_and_44560_baseline_polling(self):
-        """CVE-2026-44560 and CVE-2026-45398 have pinned digests, and CVE-2026-44560 polls owner baseline."""
-        for cve_id in ("CVE-2026-28788", "CVE-2026-44560", "CVE-2026-45398"):
+        """All 4 Tier-1 CVE pairs have pinned digests, and CVE-2026-44560 polls owner baseline."""
+        for cve_id in ("CVE-2026-28788", "CVE-2026-44560", "CVE-2026-45398", "CVE-2026-54019"):
             spec = CVE_DIFFERENTIAL_SPECS[cve_id]
             for tspec in (spec.vulnerable, spec.fixed):
                 self.assertIsNotNone(tspec.pinned_digest, f"{cve_id} {tspec.role} missing pinned_digest")
                 self.assertTrue(tspec.pinned_digest.startswith("sha256:") and len(tspec.pinned_digest) == 71)
-        self.assertIsNotNone(CVE_DIFFERENTIAL_SPECS["CVE-2026-54019"].fixed.pinned_digest)
+        self.assertEqual(
+            CVE_DIFFERENTIAL_SPECS["CVE-2026-54019"].vulnerable.pinned_digest,
+            CVE_DIFFERENTIAL_SPECS["CVE-2026-45398"].fixed.pinned_digest,
+        )
 
         spec = CVE_DIFFERENTIAL_SPECS["CVE-2026-44560"]
         adapter = _SimulatedDifferentialAdapter(cve_id="CVE-2026-44560", vulnerable=True)
@@ -3561,6 +3600,39 @@ class TestCVE54019BaselineReliability(unittest.TestCase):
         self.assertIn("embedding_diagnostics", bver)
         self.assertEqual(bver["owner_retrieval_polling"]["attempts_count"], 2)
         self.assertTrue(bver["owner_retrieval_polling"]["visibility_improved"])
+
+        # Also verify CVE-2026-45398 forwards sleep_fn/monotonic_fn/poll_max_attempts and records owner_retrieval_polling
+        spec_45398 = CVE_DIFFERENTIAL_SPECS["CVE-2026-45398"]
+        ad_45398 = _SimulatedDifferentialAdapter(cve_id="CVE-2026-45398", vulnerable=True)
+        a_45 = ad_45398.authenticate_user("http://127.0.0.1:1", "alice", "p", "owner")
+        b_45 = ad_45398.authenticate_user("http://127.0.0.1:1", "bob", "p", "attacker")
+        orig_q_coll = ad_45398.query_collection
+        q_calls = {"n": 0}
+        sleeps: List[float] = []
+
+        def flaky_45398(*args, **kwargs):
+            sess = args[1]
+            if sess.username == "alice" and q_calls["n"] == 0:
+                q_calls["n"] += 1
+                return "", [], {"documents": [[]]}
+            return orig_q_coll(*args, **kwargs)
+
+        with patch.object(ad_45398, "query_collection", side_effect=flaky_45398):
+            res_45 = evaluate_target_with_adapter(
+                adapter=ad_45398,
+                base_url="http://127.0.0.1:1",
+                spec=spec_45398,
+                target_spec=spec_45398.vulnerable,
+                alice=a_45,
+                bob=b_45,
+                run_id="sim-poll-CVE-2026-45398",
+                sleep_fn=sleeps.append,
+                monotonic_fn=lambda: 0.0,
+                poll_max_attempts=3,
+            )
+        self.assertEqual(res_45["observed_result"], "COMPROMISED")
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(res_45["baseline_verification"]["owner_retrieval_polling"]["attempts_count"], 2)
 
 
 if __name__ == "__main__":

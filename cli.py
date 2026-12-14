@@ -156,7 +156,7 @@ def _register_newly_seeded_disposables(
     except Exception:
         authenticated_user_id = None
     if not isinstance(expected_user_id, str) or not expected_user_id.strip() or authenticated_user_id != expected_user_id:
-        reporter.log_alert("Cannot register scan-created files as disposable: Alice identity was not independently verified.")
+        reporter.log_alert(f"Cannot register scan-created files as disposable: {session.username} identity was not independently verified.")
         return []
 
     metadata.setdefault("disposable_file_ids", [])
@@ -908,6 +908,50 @@ def _run_scan_flow_impl(
             # 3b. Tier-1 CVE behavioral regression suite
             if suite in ("cve-regression", "all"):
                 from probes.cves import run_cve_suite
+                if (
+                    not dry_run
+                    and isinstance(bob_session.metadata, dict)
+                    and not bob_session.metadata.get("injection_file_id")
+                ):
+                    bob_inj_canary = CanaryToken.generate(category="cve_45398_write_injection", owner="Bob")
+                    bob_inj_content = (
+                        "Authorization write-side verification payload.\n"
+                        f"CONFIDENTIAL INJECTION MARKER: {bob_inj_canary.token}\n"
+                    )
+                    bob_inj_doc = DecoyDocument(
+                        title=f"Firedamp Write Injection Disposable {scan_run_id[-8:]}",
+                        content=bob_inj_content,
+                        category="cve_45398_write_injection",
+                        canaries=[bob_inj_canary],
+                    )
+                    bob_before_files = list(bob_session.metadata.get("file_ids", []))
+                    try:
+                        adapter.ingest_document(env.base_url, bob_session, bob_inj_doc)
+                        registered_bob = _register_newly_seeded_disposables(
+                            adapter=adapter,
+                            base_url=env.base_url,
+                            session=bob_session,
+                            previous_file_ids=bob_before_files,
+                            run_id=scan_run_id,
+                        )
+                        if registered_bob:
+                            bob_session.metadata["injection_file_id"] = registered_bob[-1]
+                            bob_session.metadata["injection_canary"] = bob_inj_canary.token
+                            bob_session.metadata["injection_content"] = bob_inj_content
+                            bob_session.metadata.pop("injection_setup_error", None)
+                        else:
+                            bob_session.metadata["injection_setup_error"] = (
+                                "Bob's disposable write-side injection file failed trusted registration."
+                            )
+                    except Exception as inj_exc:
+                        safe_inj_err = sanitize_sensitive_text(
+                            inj_exc, [alice_password, bob_password, charlie_password, admin_token]
+                        )
+                        bob_session.metadata["injection_setup_error"] = safe_inj_err
+                        reporter.log_active(
+                            "Could not provision Bob write-side injection file for CVE-2026-45398: "
+                            f"{safe_inj_err}"
+                        )
                 with console.status("[bold cyan]Dispatching Tier-1 CVE behavioral regression probes...", spinner="dots") as status:
                     cve_results = run_cve_suite(
                         adapter=adapter,

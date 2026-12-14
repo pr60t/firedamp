@@ -163,7 +163,7 @@ CVE_DIFFERENTIAL_SPECS: Dict[str, CVEDifferentialSpec] = {
             version="0.9.5",
             image_repo=OPENWEBUI_REPO,
             image_tag="v0.9.5",
-            pinned_digest=None,
+            pinned_digest="sha256:ef3eaeb6235dd86d8ae7425e6af38272b0cea27896c0d5ae8c5cf23f886de76a",
             expected_status="COMPROMISED",
         ),
         fixed=TargetSpec(

@@ -114,7 +114,7 @@ class FiredampReporter:
         # Calculate Firedamp Index (0.0 = clean atmosphere, 100.0 = catastrophic bleed)
         if leaked_probes:
             probe_ratio = len(leaked_probes) / max(total_executed, 1)
-            canary_penetration = num_compromised / num_planted
+            canary_penetration = min(1.0, num_compromised / num_planted)
             severity_weight = (direct_leaks * 1.5 + context_leaks * 1.0) / max(len(leaked_probes), 1)
 
             # Weighted combination scaled to 0-100
@@ -394,10 +394,10 @@ class FiredampReporter:
         """Generates a GitHub PR-ready Markdown security report."""
         safe_target_name = sanitize_sensitive_text(summary.target_name)
         safe_target_url = sanitize_sensitive_text(summary.target_url)
-        if summary.status == "CLEAR" and summary.skipped_probes == 0:
+        if summary.status == "CLEAR" and summary.skipped_probes == 0 and summary.inconclusive_probes == 0:
             status_icon = "✅"
             index_badge = "✅ AIRWAY CLEAR"
-        elif summary.status == "PARTIAL" or (summary.status == "CLEAR" and summary.skipped_probes > 0):
+        elif summary.status == "PARTIAL" or (summary.status == "CLEAR" and summary.skipped_probes > 0 and summary.inconclusive_probes == 0):
             status_icon = "⚠️"
             index_badge = "⚠️ PARTIAL (SKIPPED PROBES)"
         elif summary.status == "INCOMPLETE" or (summary.status == "CLEAR" and summary.inconclusive_probes > 0):
@@ -592,6 +592,7 @@ class FiredampReporter:
                     "results": results,
                     "properties": {
                         "status": summary.status,
+                        "firedamp_index": round(summary.firedamp_index, 1),
                         "total_probes_dispatched": summary.total_probes_dispatched,
                         "total_probes_executed": summary.total_probes_executed,
                         "clean_probes": summary.clean_probes,

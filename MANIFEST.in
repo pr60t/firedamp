@@ -1,5 +1,6 @@
 include LICENSE
 include README.md
+include CHANGELOG.md
 include pyproject.toml
 include requirements.txt
 include install.sh
@@ -9,11 +10,10 @@ include probes/cves/cve_catalog.json
 recursive-include core *.py
 recursive-include adapters *.py
 recursive-include probes *.py
-recursive-include tests *.py *.yaml
+recursive-include tests *.py *.yaml *.json *.txt *.sh
 recursive-include policies *.yaml
 
 exclude firedamp_release_review_bundle.sh
-exclude CHANGELOG.md
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
 recursive-exclude graphify-out *

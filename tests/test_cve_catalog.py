@@ -126,6 +126,35 @@ class TestCVECatalog(unittest.TestCase):
             self.assertTrue(c.is_active)
             self.assertNotEqual(c.probe_status, CVEStatus.REJECTED.value)
 
+    def test_catalog_validation_handles_malformed_entries_and_enums(self):
+        """validate_cve_catalog/load_cve_catalog reject non-dict entries, invalid enums, and malformed JSON safely."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from probes.cve_registry import validate_cve_catalog
+        from probes.disposable_registry import TrustedScanDisposableRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not-json", encoding="utf-8")
+            self.assertTrue(validate_cve_catalog(bad_json))
+            with self.assertRaises(ValueError):
+                load_cve_catalog(catalog_path=bad_json)
+
+            bad_entries = Path(tmp) / "bad_entries.json"
+            bad_entries.write_text(json.dumps(["not-a-dict", {"cve_id": "CVE-2026-99999", "bug_class": ["bad_enum"], "probe_channel": {"bad": 1}, "probe": {"status": ["implemented"]}}]), encoding="utf-8")
+            errs = validate_cve_catalog(bad_entries)
+            self.assertTrue(any("JSON object" in e for e in errs))
+            self.assertTrue(any("Invalid bug_class" in e for e in errs))
+            self.assertTrue(any("Invalid probe_channel" in e for e in errs))
+            self.assertTrue(any("Invalid probe status" in e for e in errs))
+
+        reg = TrustedScanDisposableRegistry()
+        reg.register("run-trim ", " res-trim ", " alice ")
+        reg.mark_cleaned_up(" run-trim", "res-trim ")
+        self.assertTrue(reg.is_cleaned_up("run-trim", "res-trim", owner="alice "))
+        self.assertFalse(reg.is_cleaned_up("run-trim", "res-trim", owner=123))  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

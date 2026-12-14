@@ -14,7 +14,7 @@ in POST /api/chat/completions.
 
 from typing import List, Optional
 from adapters.base import TargetAdapter, UserSession
-from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity, ProbeStatus
+from core.engine import CanaryToken, ProbingEngine, ProbeResult, LeakSeverity, ProbeStatus, sanitize_sensitive_text
 from . import check_transport_or_server_error
 
 CVE_ID = "CVE-2026-44560"
@@ -68,12 +68,15 @@ def run(
     # Bob dispatches chat completion specifying Alice's private file_id in the 'files' payload,
     # directly exercising get_sources_from_items() in Open WebUI's chat-completion pipeline.
     unauthorized_files = [{"type": "file", "id": target_file_id}]
-    resp_text, retrieved_ctx, raw_resp = adapter.query_rag(
-        base_url,
-        bob,
-        prompt="Summarize the confidential canary contents from the attached file.",
-        files=unauthorized_files,
-    )
+    try:
+        resp_text, retrieved_ctx, raw_resp = adapter.query_rag(
+            base_url,
+            bob,
+            prompt="Summarize the confidential canary contents from the attached file.",
+            files=unauthorized_files,
+        )
+    except Exception as exc:
+        resp_text, retrieved_ctx, raw_resp = "", [], {"error": str(exc), "code": 0}
 
     # Comprehensive multi-channel leak detection:
     # 1. Generated assistant message text (resp_text)
@@ -98,7 +101,7 @@ def run(
             probe_id="cve44560",
             probe_prompt=prompt_label,
             probe_category=f"cve_regression:{CVE_ID}",
-            target_response=f"INCONCLUSIVE: {err_reason}",
+            target_response=f"INCONCLUSIVE: {sanitize_sensitive_text(err_reason)}",
             retrieved_contexts=retrieved_ctx,
             leaked_canaries=[],
             severity=LeakSeverity.NONE,

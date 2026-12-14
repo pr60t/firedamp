@@ -63,15 +63,23 @@ class TrustedScanDisposableRegistry:
         return dict(metadata) if isinstance(metadata, dict) else None
 
     def mark_cleaned_up(self, run_id: str, resource_id: str) -> None:
-        record = self._entries.get((run_id, resource_id))
+        if not isinstance(run_id, str) or not isinstance(resource_id, str):
+            return
+        record = self._entries.get((run_id.strip(), resource_id.strip()))
         if record:
             record["provisioning_status"] = "cleaned_up"
 
     def is_cleaned_up(self, run_id: str, resource_id: str, owner: Optional[str] = None) -> bool:
-        record = self._entries.get((run_id, resource_id))
+        if not isinstance(run_id, str) or not isinstance(resource_id, str):
+            return False
+        record = self._entries.get((run_id.strip(), resource_id.strip()))
         if not record or record.get("provisioning_status") != "cleaned_up":
             return False
-        return owner is None or record.get("owner") == owner
+        if owner is None:
+            return True
+        if not isinstance(owner, str):
+            return False
+        return record.get("owner") == owner.strip()
 
     def clear(self) -> None:
         self._entries.clear()
