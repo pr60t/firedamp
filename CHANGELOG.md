@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0](https://github.com/pr60t/firedamp/compare/0.2.1...v0.3.0) (2026-12-15)
+
+
+### Features
+
+* **release:** add Release Please automation, publication gates, and installer relocation ([af1f8c2](https://github.com/pr60t/firedamp/commit/af1f8c223dc6d4c7c9c21e76f2f47b50c6f2d755))
+* **release:** add Release Please automation, publication gates, and installer relocation ([24e003c](https://github.com/pr60t/firedamp/commit/24e003cd0a76c64f74ad614f428b3715307472a2))
+
+
+### Bug Fixes
+
+* **installer:** fail closed on broken git repo metadata and run failure cleanup test in empty cwd ([c6aaada](https://github.com/pr60t/firedamp/commit/c6aaadae0ed42b2c0fb3d4d59d49fc988b25f041))
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed
