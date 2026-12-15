@@ -1,0 +1,208 @@
+name: Firedamp Automated Release Publication
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      allow_recovery:
+        description: "Recover interrupted release by uploading missing assets without overwriting existing ones"
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: "Force gate evaluation even if HEAD did not modify version files"
+        required: false
+        default: false
+        type: boolean
+      target_sha:
+        description: "Optional main-branch ancestor commit SHA to evaluate/recover (defaults to HEAD)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  checks: read
+
+concurrency:
+  group: release-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-release:
+    name: Detect Release Candidate Commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_publish: ${{ steps.detect.outputs.should_publish }}
+      candidate_sha: ${{ steps.detect.outputs.candidate_sha }}
+      version: ${{ steps.detect.outputs.version }}
+      tag: ${{ steps.detect.outputs.tag }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Target Release Commit
+        id: target
+        env:
+          INPUT_TARGET_SHA: ${{ inputs.target_sha || '' }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          target_sha="$DEFAULT_SHA"
+          if [ -n "$INPUT_TARGET_SHA" ]; then
+            if ! [[ "$INPUT_TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: target_sha must be a 40-char commit SHA" >&2
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$INPUT_TARGET_SHA" "$DEFAULT_SHA"; then
+              echo "ERROR: target_sha $INPUT_TARGET_SHA is not an ancestor of main ($DEFAULT_SHA)" >&2
+              exit 1
+            fi
+            target_sha="$INPUT_TARGET_SHA"
+          fi
+          git checkout --detach "$target_sha"
+          echo "candidate_sha=$target_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Determine Whether Commit Requests Publication
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ steps.target.outputs.candidate_sha }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+          FORCE_RUN: ${{ inputs.force || false }}
+          ALLOW_RECOVERY: ${{ inputs.allow_recovery || false }}
+        run: |
+          set -euo pipefail
+          flags=(--repo "${{ github.repository }}" --commit-sha "$CANDIDATE_SHA")
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && [ -z "${{ inputs.target_sha || '' }}" ]; then
+            flags+=(--before-sha "$BEFORE_SHA")
+          fi
+          if [ "$FORCE_RUN" = "true" ]; then
+            flags+=(--force)
+          fi
+          if [ "$ALLOW_RECOVERY" = "true" ]; then
+            flags+=(--allow-recovery)
+          fi
+          info="$(python3 scripts/release_manager.py detect-release "${flags[@]}")"
+          echo "$info"
+          should_pub="$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1])["should_publish"]).lower())' "$info")"
+          ver="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$info")"
+          tag="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$info")"
+          {
+            echo "should_publish=$should_pub"
+            echo "candidate_sha=$CANDIDATE_SHA"
+            echo "version=$ver"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  verify-ci:
+    name: Verify Required CI (Python 3.10-3.12 & Packaging)
+    needs: detect-release
+    if: github.ref == 'refs/heads/main' && needs.detect-release.outputs.should_publish == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.detect-release.outputs.candidate_sha }}
+
+  verify-smoke:
+    name: Verify CLI Simulation Smoke Check
+    needs: detect-release
+    if: github.ref == 'refs/heads/main' && needs.detect-release.outputs.should_publish == 'true'
+    uses: ./.github/workflows/audit.yml
+    with:
+      ref: ${{ needs.detect-release.outputs.candidate_sha }}
+
+  publish-and-verify:
+    name: Gate, Tag, Publish & Post-Release Verify (${{ needs.detect-release.outputs.tag }})
+    needs: [detect-release, verify-ci, verify-smoke]
+    if: github.ref == 'refs/heads/main' && needs.detect-release.outputs.should_publish == 'true' && needs.verify-ci.result == 'success' && needs.verify-smoke.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      checks: read
+
+    steps:
+      - name: Checkout Exact Release Candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.detect-release.outputs.candidate_sha }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Runtime & Build Dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -r requirements.txt
+
+      - name: Record Upstream Reusable Workflow Results
+        run: |
+          cat <<'EOF' > /tmp/verified-ci.json
+          {
+            "Test & Package (Python 3.10)": {"status": "completed", "conclusion": "success"},
+            "Test & Package (Python 3.11)": {"status": "completed", "conclusion": "success"},
+            "Test & Package (Python 3.12)": {"status": "completed", "conclusion": "success"},
+            "CLI Dry-Run Simulation Smoke Check": {"status": "completed", "conclusion": "success"}
+          }
+          EOF
+
+      - name: Evaluate Mandatory Gates, Create Tag, Build & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ needs.detect-release.outputs.candidate_sha }}
+          ALLOW_RECOVERY: ${{ inputs.allow_recovery || false }}
+        run: |
+          set -euo pipefail
+          flags=(
+            --repo "${{ github.repository }}"
+            --commit-sha "$CANDIDATE_SHA"
+            --dist-dir /tmp/release-dist
+            --ci-checks-json /tmp/verified-ci.json
+          )
+          if [ "$ALLOW_RECOVERY" = "true" ]; then
+            flags+=(--allow-recovery)
+          fi
+          python3 scripts/release_manager.py publish-release "${flags[@]}"
+
+      - name: Upload Built Release Artifacts (Workflow Record)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: firedamp-release-${{ needs.detect-release.outputs.tag }}
+          path: /tmp/release-dist
+          retention-days: 30
+
+      - name: Post-Release Remote Verification (Tag, Checksums & Wheel CLI)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ needs.detect-release.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.detect-release.outputs.tag }}"
+          ver="${{ needs.detect-release.outputs.version }}"
+
+          resolved_sha="$(git ls-remote origin "refs/tags/${tag}^{}" | awk '{print $1}')"
+          if [ "$resolved_sha" != "$CANDIDATE_SHA" ]; then
+            echo "ERROR: Remote tag $tag resolves to '$resolved_sha', expected '$CANDIDATE_SHA'" >&2
+            exit 1
+          fi
+
+          rm -rf /tmp/post-release-verify
+          mkdir -p /tmp/post-release-verify
+          gh release download "$tag" --repo "${{ github.repository }}" --dir /tmp/post-release-verify
+          (cd /tmp/post-release-verify && sha256sum -c SHA256SUMS.txt)
+          python3 scripts/release_manager.py verify-artifacts --dist-dir /tmp/post-release-verify

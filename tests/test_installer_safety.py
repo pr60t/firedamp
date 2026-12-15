@@ -102,8 +102,10 @@ class TestInstallScriptSafety(unittest.TestCase):
             f.write("#!/bin/sh\nexit 1\n")
         os.chmod(os.path.join(broken_bin_dir, "git"), 0o755)
 
+        empty_cwd = os.path.join(self.test_dir, "empty_cwd_failure")
+        os.makedirs(empty_cwd, exist_ok=True)
         path_with_broken = f"{broken_bin_dir}:{os.environ.get('PATH', '')}"
-        res = self._run_installer(env_overrides={"PATH": path_with_broken})
+        res = self._run_installer(env_overrides={"PATH": path_with_broken}, cwd=empty_cwd)
         self.assertNotEqual(res.returncode, 0)
 
         # Ensure no staging directory was left behind in parent dir
@@ -621,13 +623,46 @@ done
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("dirty", (res.stderr + res.stdout).lower())
 
-    def test_remote_installer_defaults_to_pinned_0_2_1_ref(self):
-        """Remote clone defaults to 0.2.1 and honors FIREDAMP_REF override."""
+    def test_remote_installer_defaults_to_pinned_release_ref(self):
+        """Remote clone defaults to canonical release tag and honors FIREDAMP_REF override."""
+        import core
+        from scripts.release_manager import resolve_expected_tag
+
+        expected_ref = resolve_expected_tag(core.__version__)
         with open(INSTALL_SH, "r") as f:
             content = f.read()
-        self.assertIn('DEFAULT_FIREDAMP_REF="0.2.1"', content)
+        self.assertIn(f'DEFAULT_FIREDAMP_REF="{expected_ref}"', content)
         self.assertIn('FIREDAMP_REF="${FIREDAMP_REF:-$DEFAULT_FIREDAMP_REF}"', content)
         self.assertIn('--branch "$FIREDAMP_REF"', content)
+
+    def test_remote_installer_supports_historical_and_prefixed_tags(self):
+        """Remote installer works with both historical (v0.1.0/0.2.0/0.2.1) and future (v0.2.2) tags."""
+        import core
+        from scripts.release_manager import resolve_expected_tag
+
+        default_tag = resolve_expected_tag(core.__version__)
+        remote_repo = self._create_clean_local_repo("remote_multi_tags")
+        tags = ("v0.1.0", "0.2.0", "0.2.1", "v0.2.2")
+        for tag in tags:
+            subprocess.run(["git", "tag", tag], cwd=remote_repo, check=True)
+
+        for idx, tag in enumerate(tags):
+            empty_cwd = os.path.join(self.test_dir, f"empty_cwd_multi_{idx}")
+            os.makedirs(empty_cwd, exist_ok=True)
+            script_path = self._create_mocked_installer("")
+            env = os.environ.copy()
+            env["HOME"] = self.home_dir
+            env["FIREDAMP_INSTALL_DIR"] = os.path.join(self.test_dir, f"inst_multi_{idx}")
+            env["FIREDAMP_BIN_DIR"] = os.path.join(self.test_dir, f"bin_multi_{idx}")
+            env["FIREDAMP_REPO_URL"] = f"file://{remote_repo}"
+            env["FIREDAMP_REF"] = tag
+
+            res = subprocess.run(["bash", script_path], cwd=empty_cwd, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"tag={tag} stdout={res.stdout}\nstderr={res.stderr}")
+            if tag == default_tag:
+                self.assertIn(f"Cloning Firedamp stable release ({tag})", res.stdout)
+            else:
+                self.assertIn(f"Cloning Firedamp custom reference ({tag})", res.stdout)
 
     def test_remote_installer_fails_clearly_on_missing_ref(self):
         """Requesting an unknown FIREDAMP_REF fails with an explicit message and cleans staging."""

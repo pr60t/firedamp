@@ -53,6 +53,12 @@ fi
 DEFAULT_FIREDAMP_REF="0.2.1"
 FIREDAMP_REF="${FIREDAMP_REF:-$DEFAULT_FIREDAMP_REF}"
 FIREDAMP_REPO_URL="${FIREDAMP_REPO_URL:-https://github.com/pr60t/firedamp.git}"
+case "$FIREDAMP_REF" in
+    ""|-*|*".."*|*[[:space:][:cntrl:]]*) echo -e "${RED}[ERROR] Invalid FIREDAMP_REF '${FIREDAMP_REF}'.${NC}" >&2; exit 1 ;;
+esac
+case "$FIREDAMP_REPO_URL" in
+    ""|-*|ext::*|*[[:space:][:cntrl:]]*) echo -e "${RED}[ERROR] Invalid FIREDAMP_REPO_URL '${FIREDAMP_REPO_URL}'.${NC}" >&2; exit 1 ;;
+esac
 TARGET_INSTALL_DIR="${FIREDAMP_INSTALL_DIR:-${HOME}/.firedamp}"
 BIN_DIR="${FIREDAMP_BIN_DIR:-${HOME}/.local/bin}"
 LAUNCHER="${BIN_DIR}/firedamp"
@@ -212,7 +218,11 @@ trap cleanup_sigterm TERM
 # 7. Populate staging directory
 if [ "$LOCAL_REPO" = true ]; then
     echo -e "${CYAN}[~] Staging from local source directory: ${REPO_SOURCE}${NC}"
-    if git -C "$REPO_SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ -e "${REPO_SOURCE}/.git" ]; then
+        if ! git -C "$REPO_SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo -e "${RED}[ERROR] Git repository metadata detected at ${REPO_SOURCE}, but 'git' failed to inspect it.${NC}" >&2
+            exit 1
+        fi
         if [ -n "$(git -C "$REPO_SOURCE" status --porcelain)" ]; then
             echo -e "${RED}[ERROR] Local Git checkout is dirty (has uncommitted changes or untracked files): ${REPO_SOURCE}${NC}" >&2
             echo "Refusing to install because 'git clone' only installs committed HEAD state, not local edits." >&2
@@ -223,19 +233,26 @@ if [ "$LOCAL_REPO" = true ]; then
     else
         # Non-Git local directory (e.g., extracted source tarball): copy safely excluding secrets/caches/venvs
         python3 -c '
-import shutil, sys
+import os, pathlib, shutil, sys
 src, dst = sys.argv[1], sys.argv[2]
+for root, dirs, files in os.walk(src, followlinks=False):
+    dirs[:] = [d for d in dirs if d not in {".git", ".venv", "__pycache__", "evidence", "graphify-out", "scratch"}]
+    for name in dirs + files:
+        p = pathlib.Path(root) / name
+        if p.is_symlink():
+            sys.stderr.write(f"[ERROR] Refusing symlink in local non-Git source copy: {p}\n")
+            sys.exit(1)
 def ignore(d, names):
     ignored = set()
     for n in names:
-        if n in {".git", ".venv", "__pycache__", "evidence", "graphify-out", "firedamp_release_review_bundle.sh"}:
+        if n in {".git", ".venv", "__pycache__", "evidence", "graphify-out", "scratch", "firedamp_release_review_bundle.sh"}:
             ignored.add(n)
         elif n.startswith(".env") and n != ".env.example":
             ignored.add(n)
-        elif n.endswith((".pyc", ".pyo")):
+        elif n.endswith((".pyc", ".pyo", ".pem", ".key", ".p12", ".pfx")):
             ignored.add(n)
     return ignored
-shutil.copytree(src, dst, ignore=ignore)
+shutil.copytree(src, dst, ignore=ignore, symlinks=False)
 ' "$REPO_SOURCE" "${STAGING_DIR}/repo"
     fi
 else
@@ -244,16 +261,16 @@ else
     else
         echo -e "${YELLOW}[~] Cloning Firedamp custom reference (${FIREDAMP_REF}) into staging area...${NC}"
     fi
-    if ! git clone --depth 1 --branch "$FIREDAMP_REF" "$FIREDAMP_REPO_URL" "${STAGING_DIR}/repo" -q 2>/dev/null; then
+    if ! git clone --depth 1 --branch "$FIREDAMP_REF" -q -- "$FIREDAMP_REPO_URL" "${STAGING_DIR}/repo" 2>/dev/null; then
         rm -rf "${STAGING_DIR}/repo"
-        if ! git clone "$FIREDAMP_REPO_URL" "${STAGING_DIR}/repo" -q 2>/dev/null; then
+        if ! git clone -q -- "$FIREDAMP_REPO_URL" "${STAGING_DIR}/repo" 2>/dev/null; then
             echo -e "${RED}[ERROR] Could not obtain Firedamp source while fetching '${FIREDAMP_REF}' from ${FIREDAMP_REPO_URL}.${NC}" >&2
             echo "Verify network access or install from a clean local source checkout." >&2
             exit 1
         fi
-        if ! git -C "${STAGING_DIR}/repo" checkout "$FIREDAMP_REF" -q 2>/dev/null; then
+        if ! git -C "${STAGING_DIR}/repo" checkout -q "$FIREDAMP_REF" -- 2>/dev/null; then
             echo -e "${RED}[ERROR] Requested Firedamp version/ref '${FIREDAMP_REF}' could not be obtained from ${FIREDAMP_REPO_URL}.${NC}" >&2
-            echo "Verify that tag or branch '${FIREDAMP_REF}' exists (for example '0.2.1', '0.2.0', 'v0.1.0', or 'main')." >&2
+            echo "Verify that tag or branch '${FIREDAMP_REF}' exists (for example 'v0.2.2', '0.2.1', '0.2.0', or 'v0.1.0')." >&2
             exit 1
         fi
     fi
@@ -298,6 +315,51 @@ STAGING_PUBLISH_DIR="${STAGING_DIR}/payload"
 mkdir -p "$STAGING_PUBLISH_DIR"
 mv "${STAGING_DIR}/repo" "${STAGING_PUBLISH_DIR}/repo"
 mv "${STAGING_DIR}/venv" "${STAGING_PUBLISH_DIR}/venv"
+
+# Relocate virtualenv shebangs and editable metadata from temporary staging path
+# to TARGET_INSTALL_DIR prior to atomic no-clobber publication.
+python3 -c '
+import pathlib, sys
+staging_dir = sys.argv[1].rstrip("/")
+target_dir = sys.argv[2].rstrip("/")
+publish_venv = pathlib.Path(sys.argv[3])
+old_venv = f"{staging_dir}/venv"
+new_venv = f"{target_dir}/venv"
+old_repo = f"{staging_dir}/repo"
+new_repo = f"{target_dir}/repo"
+old_shebang = f"#!{old_venv}/".encode("utf-8")
+new_shebang = f"#!{new_venv}/".encode("utf-8")
+
+bin_dir = publish_venv / "bin"
+old_venv_bytes = old_venv.encode("utf-8")
+new_venv_bytes = new_venv.encode("utf-8")
+if bin_dir.is_dir():
+    for entry in bin_dir.iterdir():
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        data = entry.read_bytes()
+        if data.startswith(old_shebang):
+            entry.write_bytes(new_shebang + data[len(old_shebang):])
+        elif data.startswith(b"#!/bin/sh") and b"\x27\x27\x27exec\x27" in data[:512] and old_venv_bytes in data[:512]:
+            head = data[:512].replace(old_venv_bytes, new_venv_bytes)
+            entry.write_bytes(head + data[512:])
+        elif entry.name.startswith("activate") and old_venv_bytes in data:
+            entry.write_bytes(data.replace(old_venv_bytes, new_venv_bytes))
+
+for root_file in (publish_venv / "pyvenv.cfg",):
+    if root_file.is_file():
+        txt = root_file.read_text(encoding="utf-8", errors="ignore")
+        if old_venv in txt:
+            root_file.write_text(txt.replace(old_venv, new_venv), encoding="utf-8")
+
+for sp in publish_venv.glob("lib*/python*/site-packages"):
+    for meta in list(sp.glob("*.pth")) + list(sp.glob("__editable__*.py")) + list(sp.glob("*.dist-info/direct_url.json")):
+        if meta.is_file():
+            txt = meta.read_text(encoding="utf-8", errors="ignore")
+            updated = txt.replace(old_repo, new_repo).replace(old_venv, new_venv)
+            if updated != txt:
+                meta.write_text(updated, encoding="utf-8")
+' "$STAGING_DIR" "$TARGET_INSTALL_DIR" "${STAGING_PUBLISH_DIR}/venv"
 
 echo -e "${CYAN}[~] Publishing installation atomically...${NC}"
 PUBLISH_SCRIPT='

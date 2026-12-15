@@ -14,7 +14,7 @@ Get Firedamp installed, run an offline simulation, and audit a multi-tenant RAG 
 
 ### Step 1: Install Firedamp
 
-> **Version & Tag Note:** Package metadata (`core/__init__.py`, `pyproject.toml`), `firedamp version`, and `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) are aligned on `0.2.1` (matching the `0.2.x` tag convention without a `v` prefix).
+> **Version & Tag Note:** Package metadata (`core/__init__.py`, `pyproject.toml`), `firedamp version`, and `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) are aligned on `0.2.1` (historical `0.2.0`/`0.2.1` tags omit the `v` prefix; future automated releases use `vMAJOR.MINOR.PATCH`).
 
 #### Option A: Setup from Source (Recommended Cross-Platform)
 ```bash
