@@ -102,8 +102,10 @@ class TestInstallScriptSafety(unittest.TestCase):
             f.write("#!/bin/sh\nexit 1\n")
         os.chmod(os.path.join(broken_bin_dir, "git"), 0o755)
 
+        empty_cwd = os.path.join(self.test_dir, "empty_cwd_failure")
+        os.makedirs(empty_cwd, exist_ok=True)
         path_with_broken = f"{broken_bin_dir}:{os.environ.get('PATH', '')}"
-        res = self._run_installer(env_overrides={"PATH": path_with_broken})
+        res = self._run_installer(env_overrides={"PATH": path_with_broken}, cwd=empty_cwd)
         self.assertNotEqual(res.returncode, 0)
 
         # Ensure no staging directory was left behind in parent dir

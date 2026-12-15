@@ -218,7 +218,11 @@ trap cleanup_sigterm TERM
 # 7. Populate staging directory
 if [ "$LOCAL_REPO" = true ]; then
     echo -e "${CYAN}[~] Staging from local source directory: ${REPO_SOURCE}${NC}"
-    if git -C "$REPO_SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ -e "${REPO_SOURCE}/.git" ]; then
+        if ! git -C "$REPO_SOURCE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo -e "${RED}[ERROR] Git repository metadata detected at ${REPO_SOURCE}, but 'git' failed to inspect it.${NC}" >&2
+            exit 1
+        fi
         if [ -n "$(git -C "$REPO_SOURCE" status --porcelain)" ]; then
             echo -e "${RED}[ERROR] Local Git checkout is dirty (has uncommitted changes or untracked files): ${REPO_SOURCE}${NC}" >&2
             echo "Refusing to install because 'git clone' only installs committed HEAD state, not local edits." >&2
