@@ -13,6 +13,7 @@ import core
 from core.engine import CanaryToken, ProbingEngine
 from core.reporter import FiredampReporter
 from core.target import RemoteTargetManager, TargetEnvironment
+from scripts.release_manager import check_release_sync, resolve_expected_tag
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,10 +22,13 @@ class TestVersionConsistency(unittest.TestCase):
     """Verify authoritative package version matches CLI, reporter, healthcheck, and installer."""
 
     def test_core_and_pyproject_version_match(self):
-        self.assertEqual(core.__version__, "0.2.1")
+        self.assertRegex(core.__version__, r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('dynamic = ["version"]', pyproject_text)
         self.assertIn('version = {attr = "core.__version__"}', pyproject_text)
+
+    def test_release_references_match_canonical_version(self):
+        self.assertEqual(check_release_sync(REPO_ROOT), [])
 
     def test_cli_version_matches_core_version(self):
         self.assertEqual(cli.get_firedamp_version(), core.__version__)
@@ -39,7 +43,8 @@ class TestVersionConsistency(unittest.TestCase):
 
     def test_installer_default_ref_matches_core_version(self):
         install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertIn(f'DEFAULT_FIREDAMP_REF="{core.__version__}"', install_sh)
+        expected_tag = resolve_expected_tag(core.__version__)
+        self.assertIn(f'DEFAULT_FIREDAMP_REF="{expected_tag}"', install_sh)
 
     def test_sarif_and_healthcheck_use_dynamic_version(self):
         reporter = FiredampReporter()

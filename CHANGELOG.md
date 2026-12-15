@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (Preparing 0.2.1)
+## [0.2.1] - 2026-12-14
 
 ### Fixed
 - **Composite Action, Probe & Matrix Fail-Closed Hardening, CLI Write-Side 45398, Packaging & Live Lab (`action.yml`, `core/`, `adapters/`, `probes/`, `cli.py`, `MANIFEST.in`, `ci.yml`, `openwebui_cve_lab/`)**: Hardened `.github/actions/firedamp-scan/action.yml` against shell word-splitting/injection using `env:` + bash arrays and populated the `firedamp-index` output (`runs[0].properties.firedamp_index` in SARIF/JSON); ensured auth-matrix replay (`core/matrix.py`), `OpenWebUILifecycleMixin.get_user_memories()`, and scenario/CVE probes (`lifecycle.py`, `agent_memory.py`, `write_poisoning.py`, `cve_2026_28788.py`, `cve_2026_44560.py`, `cve_2026_45398.py`, `cve_2026_54019.py`) fail closed on nested transport/5xx/405/uncoded-error responses, sanitize diagnostic exceptions, and never report HTTP 5xx/transport failures as `ENFORCED` or `CLEAN`; auto-provisioned Bob's disposable `injection_file_id` during CLI `cve-regression`/`all` scans and avoided disposable-file collisions with `write_poisoning` in `--suite all`; aligned `render_markdown()` `inconclusive_probes` checks with `render_summary()`; updated `MANIFEST.in` and `ci.yml` to include and run simulation JSON fixtures in `sdist`; pinned `v0.9.5` digest for `CVE-2026-54019`, added baseline polling for `CVE-2026-45398` in `runner.py`, reconciled `README.md`/`docs/audits/README.md` post-`f941414` provenance notes, and hardened `cve_registry.py`/`disposable_registry.py`/`sync-wiki.yml`.

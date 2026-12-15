@@ -143,7 +143,7 @@ Firedamp strictly separates five verification tiers to ensure reproducibility an
 ### Installation
 
 > **Release & Installer Tag Alignment (`0.2.1`):**
-> - Package metadata (`core/__init__.py`, `pyproject.toml`), `firedamp version`, SARIF telemetry, and `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) all use the authoritative `0.2.1` release version (matching the `0.2.x` release tag convention with no `v` prefix).
+> - Package metadata (`core/__init__.py`, `pyproject.toml`), `firedamp version`, SARIF telemetry, and `install.sh` (`DEFAULT_FIREDAMP_REF="0.2.1"`) all use the authoritative `0.2.1` release version (historical `0.2.0`/`0.2.1` tags omit the `v` prefix; future automated releases use `vMAJOR.MINOR.PATCH`).
 > - **Source-checkout installation** installs the current checkout directly; **release-pinned `install.sh`** clones `0.2.1` by default unless `FIREDAMP_REF` is overridden.
 
 #### Transparent Setup from Source (Recommended for `main`)

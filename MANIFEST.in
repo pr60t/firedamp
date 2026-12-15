@@ -5,13 +5,21 @@ include pyproject.toml
 include requirements.txt
 include install.sh
 include .env.example
+include release-please-config.json
+include .release-please-manifest.json
+include release-provenance.json
+include scripts/release_manager.py
 include probes/cves/cve_catalog.json
+include probes/cves/CVE_CATALOG.md
 
 recursive-include core *.py
 recursive-include adapters *.py
 recursive-include probes *.py
 recursive-include tests *.py *.yaml *.json *.txt *.sh
 recursive-include policies *.yaml
+recursive-include wiki *.md
+recursive-include .github/workflows *.yml
+include .github/actions/firedamp-scan/action.yml
 
 exclude firedamp_release_review_bundle.sh
 recursive-exclude * __pycache__
