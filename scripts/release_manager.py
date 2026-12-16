@@ -750,8 +750,16 @@ def evaluate_publication_gates(
             and val_sec_digest == current_sec_digest
             and changed_files_since_validated
         ):
+            filtered_changed = [
+                rel
+                for rel in changed_files_since_validated
+                if not (
+                    rel == "release-provenance.json"
+                    and live_validation.get("github_api_verified") is True
+                )
+            ]
             eligible, disallowed = is_reuse_eligible_diff(
-                changed_files_since_validated,
+                filtered_changed,
                 changed_hunks_since_validated,
             )
             if eligible:
@@ -1042,12 +1050,32 @@ def build_artifacts(repo_root: Path, out_dir: Path) -> list[Path]:
 
 def _run_gh_json(args: Sequence[str]) -> Any:
     res = subprocess.run(["gh", *args], check=True, capture_output=True, text=True)
-    return json.loads(res.stdout) if res.stdout.strip() else {}
+    raw = res.stdout.strip()
+    if not raw:
+        return [] if "--paginate" in args else {}
+    if "--paginate" not in args:
+        return json.loads(raw)
+    decoder = json.JSONDecoder()
+    items: list[Any] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        while idx < length and raw[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, next_idx = decoder.raw_decode(raw, idx)
+        if isinstance(obj, list):
+            items.extend(obj)
+        else:
+            items.append(obj)
+        idx = next_idx
+    return items
 
 
 def _fetch_ci_checks_from_github(repo: str, commit_sha: str) -> dict[str, dict[str, str]]:
     """Fetch paginated check-runs for ``commit_sha``, keeping the newest run per name."""
-    raw = _run_gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/commits/{commit_sha}/check-runs?per_page=100"])
+    raw = _run_gh_json(["api", "--paginate", f"repos/{repo}/commits/{commit_sha}/check-runs?per_page=100"])
     pages = raw if isinstance(raw, list) else [raw]
     all_runs: list[dict[str, Any]] = []
     for page in pages:
@@ -1128,7 +1156,7 @@ def _verify_live_validation_via_github(
         )
 
     jobs_pages = _run_gh_json(
-        ["api", "--paginate", "--slurp", f"repos/{validation_repo}/actions/runs/{run_id}/jobs?per_page=100"]
+        ["api", "--paginate", f"repos/{validation_repo}/actions/runs/{run_id}/jobs?per_page=100"]
     )
     job_list: list[dict[str, Any]] = []
     for page in (jobs_pages if isinstance(jobs_pages, list) else [jobs_pages]):
@@ -1150,7 +1178,7 @@ def _verify_live_validation_via_github(
             raise ValueError(f"GitHub run {run_id} job for {cve_id} did not succeed")
 
     art_pages = _run_gh_json(
-        ["api", "--paginate", "--slurp", f"repos/{validation_repo}/actions/runs/{run_id}/artifacts?per_page=100"]
+        ["api", "--paginate", f"repos/{validation_repo}/actions/runs/{run_id}/artifacts?per_page=100"]
     )
     art_names: set[str] = set()
     for page in (art_pages if isinstance(art_pages, list) else [art_pages]):

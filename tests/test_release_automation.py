@@ -24,6 +24,7 @@ from scripts.release_manager import (
     _fetch_ci_checks_from_github,
     _git_diff_against,
     _merge_ci_check_overrides,
+    _run_gh_json,
     _verify_live_validation_via_github,
     build_artifacts,
     calculate_next_version,
@@ -744,6 +745,45 @@ class TestSecurityAndApiHardening(unittest.TestCase):
             )
             self.assertFalse(res.passed)
             self.assertEqual(res.checks["live_validation"], "FAIL")
+
+            # Unverified provenance in diff still fails reuse even if security_digest matches
+            res_unverified_diff = evaluate_publication_gates(
+                repo_root=repo,
+                candidate_sha="a" * 40,
+                candidate_tree_sha="b" * 40,
+                ci_checks=_passing_ci_checks(),
+                live_validation=dict(live, source_commit_sha="0" * 40, source_tree_sha="1" * 40),
+                changed_files_since_validated=["release-provenance.json", "CHANGELOG.md"],
+                require_github_live_verification=False,
+            )
+            self.assertFalse(res_unverified_diff.passed)
+
+            # Once verified against GitHub Actions API, committing release-provenance.json + docs/version still qualifies for reuse
+            res_verified_diff = evaluate_publication_gates(
+                repo_root=repo,
+                candidate_sha="a" * 40,
+                candidate_tree_sha="b" * 40,
+                ci_checks=_passing_ci_checks(),
+                live_validation=dict(
+                    live,
+                    source_commit_sha="0" * 40,
+                    source_tree_sha="1" * 40,
+                    github_api_verified=True,
+                ),
+                changed_files_since_validated=["release-provenance.json", "CHANGELOG.md"],
+                require_github_live_verification=True,
+            )
+            self.assertTrue(res_verified_diff.passed, res_verified_diff.errors)
+            self.assertEqual(res_verified_diff.evidence_mode, "reused_unchanged_security_tree")
+
+    def test_run_gh_json_decodes_concatenated_paginated_json(self):
+        from unittest.mock import patch
+
+        fake_stdout = '{"jobs": [{"id": 1}]}\n{"jobs": [{"id": 2}]}\n'
+        completed = subprocess.CompletedProcess(["gh", "api"], 0, stdout=fake_stdout, stderr="")
+        with patch("subprocess.run", return_value=completed):
+            pages = _run_gh_json(["api", "--paginate", "repos/pr60t/firedamp/actions/runs/1/jobs"])
+        self.assertEqual(pages, [{"jobs": [{"id": 1}]}, {"jobs": [{"id": 2}]}])
 
     def test_github_api_live_validation_and_ci_pagination_and_override_blocking(self):
         from unittest.mock import patch
